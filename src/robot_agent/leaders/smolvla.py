@@ -29,6 +29,7 @@ class SmolVLAConfig:
     camera_order: tuple[str, ...] = ("scene", "wrist")
     max_joint_step_deg: float = 12.0
     compile_model: bool = False
+    n_action_steps: int | None = None
 
 
 def load_smolvla_config(path: str | Path | None = None) -> SmolVLAConfig:
@@ -45,6 +46,7 @@ def load_smolvla_config(path: str | Path | None = None) -> SmolVLAConfig:
         camera_order=tuple(str(c) for c in cam_order),
         max_joint_step_deg=float(raw.get("max_joint_step_deg", 12.0)),
         compile_model=bool(raw.get("compile_model", False)),
+        n_action_steps=(None if raw.get("n_action_steps") is None else int(raw["n_action_steps"])),
     )
 
 
@@ -200,7 +202,7 @@ class SmolVLALeader:
             preprocessor_overrides={"device_processor": {"device": self._device}},
         )
         self._image_keys = list(policy.config.image_features.keys())
-        self._n_action_steps = getattr(policy.config, "n_action_steps", None)
+        self._n_action_steps = self.cfg.n_action_steps if self.cfg.n_action_steps is not None else getattr(policy.config, "n_action_steps", None)
 
     @property
     def instruction(self) -> str:

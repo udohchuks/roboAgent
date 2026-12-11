@@ -4,7 +4,8 @@ device: auto                         # auto | cuda | cpu
 precision: auto                      # auto (bf16 on Ampere+, else fp16/fp32) | bf16 | fp16 | fp32
 camera_order: [scene, wrist]         # mapped in order to checkpoint image keys (or by exact name)
 max_joint_step_deg: 12.0             # per-tick safety clamp in LeRobot units (prevents violent zero-shot jumps)
-compile_model: false                 # set true for long evaluation sweeps on CUDA
+compile_model: false
+n_action_steps: 20                 # set true for long evaluation sweeps on CUDA
 
 # Memory-optimized training defaults for a single 16-24 GB RunPod GPU (lerobot 0.7.0)
 training:

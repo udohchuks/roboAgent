@@ -70,6 +70,8 @@ def export_cli(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--encoder-threads", type=int, default=None)
     parser.add_argument("--chunk-frames", type=int, default=150, help="Frames decoded at once (bounds memory).")
+    parser.add_argument("--video-mb", type=int, default=5, help="Target MP4 chunk size in MB (larger = fewer muxes).")
+    parser.add_argument("--cache-run-video", action="store_true", help="Decode each run's MP4 once in memory (much faster when a run has many episodes).")
     parser.add_argument("--skip-replay", action="store_true", help="Skip the (slow) replay check.")
     parser.add_argument("--min-frames", type=int, default=8)
     args = parser.parse_args(argv)
@@ -157,31 +159,64 @@ def export_cli(argv: list[str] | None = None) -> int:
         rgb_encoder=RGBEncoderConfig(vcodec=args.vcodec, preset=args.preset),
         streaming_encoding=args.streaming,
         encoder_threads=args.encoder_threads,
+        video_files_size_in_mb=args.video_mb,
+        metadata_buffer_size=200,
     )
     by_dir = {r.run_dir: r for r in runs}
+    cached_dir: Path | None = None
+    cached_scene: np.ndarray | None = None
+    cached_wrist: np.ndarray | None = None
+
+    def _decode_full_mp4(mp4_path: Path) -> np.ndarray:
+        import av
+
+        frames_out: list[np.ndarray] = []
+        with av.open(str(mp4_path)) as container:
+            for fr in container.decode(video=0):
+                frames_out.append(fr.to_ndarray(format="rgb24"))
+        return np.stack(frames_out, axis=0)
+
     for k, ep in enumerate(episodes):
         run = by_dir[ep.run_dir]
         state = run.frames["state"]
         action = run.frames["action_label"]
-        # Decode in chunks so a long episode never holds all its frames in memory at once.
-        for c0 in range(ep.start, ep.end + 1, args.chunk_frames):
-            n = min(args.chunk_frames, ep.end + 1 - c0)
-            scene = read_frames(run.run_dir / "scene.mp4", c0, n, size, fps)
-            wrist = read_frames(run.run_dir / "wrist.mp4", c0, n, size, fps)
-            for j in range(n):
-                i = c0 + j
+        if args.cache_run_video:
+            if cached_dir != ep.run_dir:
+                cached_scene = _decode_full_mp4(run.run_dir / "scene.mp4")
+                cached_wrist = _decode_full_mp4(run.run_dir / "wrist.mp4")
+                cached_dir = ep.run_dir
+            assert cached_scene is not None and cached_wrist is not None
+            for i in range(ep.start, ep.end + 1):
                 dataset.add_frame(
                     {
                         "observation.state": state[i].astype(np.float32),
                         "action": action[i].astype(np.float32),
-                        "observation.images.scene": scene[j],
-                        "observation.images.wrist": wrist[j],
+                        "observation.images.scene": cached_scene[i],
+                        "observation.images.wrist": cached_wrist[i],
                         "task": ep.prompt,
                     }
                 )
-            del scene, wrist
+        else:
+            # Decode in chunks so a long episode never holds all its frames in memory at once.
+            for c0 in range(ep.start, ep.end + 1, args.chunk_frames):
+                n = min(args.chunk_frames, ep.end + 1 - c0)
+                scene = read_frames(run.run_dir / "scene.mp4", c0, n, size, fps)
+                wrist = read_frames(run.run_dir / "wrist.mp4", c0, n, size, fps)
+                for j in range(n):
+                    i = c0 + j
+                    dataset.add_frame(
+                        {
+                            "observation.state": state[i].astype(np.float32),
+                            "action": action[i].astype(np.float32),
+                            "observation.images.scene": scene[j],
+                            "observation.images.wrist": wrist[j],
+                            "task": ep.prompt,
+                        }
+                    )
+                del scene, wrist
         dataset.save_episode()
-        print(f"[{k + 1}/{len(episodes)}] copy {ep.copy} seed {ep.seed} {ep.length} frames: {ep.prompt}", flush=True)
+        if (k + 1) % 50 == 0 or k == 0 or (k + 1) == len(episodes):
+            print(f"[{k + 1}/{len(episodes)}] copy {ep.copy} seed {ep.seed} {ep.length} frames: {ep.prompt}", flush=True)
     if hasattr(dataset, "finalize"):
         dataset.finalize()
     print(f"Wrote {len(episodes)} episodes to {ds_root}", flush=True)

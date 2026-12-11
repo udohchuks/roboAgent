@@ -21,30 +21,18 @@ from robot_agent.sim.units import JOINT_NAMES
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
 
-def build_system_prompt() -> str:
-    """Build System 2 prompt with the exact SmolVLA menu, examples, and optional perception tool."""
-    return (
-        "You are System 2, the visual orchestrator for a 6-DOF SO-101 tabletop robot arm. "
-        "You see the live scene camera (and scene_projected showing SmolVLA predicted path), "
-        "the wrist camera, current joint positions, servo grasp state (OPEN / EMPTY_CLOSED / HOLDING / DROPPED), "
-        "and recent subtasks. You MUST output instructions matching the exact SmolVLA training menu format:\n"
-        "  Task: <overall task> Step: <menu step>\n"
-        "Valid per-action steps (Stage 1 / fine control):\n"
-        "  Move above the {obj}. | Lower to the {obj}. | Close the gripper. | Lift. | "
-        "Move over the box. | Lower into the box. | Open the gripper. | Back off. | Go home.\n"
-        "Valid per-object step (Stage 2):\n"
-        "  Pick up the {obj} and place it into the box.\n"
-        "Keep the exact same subtask string while SmolVLA is still making progress; only switch when a step completes or fails.\n"
-        "Examples:\n"
-        "  {\"subtask\": \"Task: Pack the plum and the strawberry into the box. Step: Move above the plum.\", \"done\": false, \"reason\": \"Plum is on the right side of the table; gripper is open.\"}\n"
-        "  {\"subtask\": \"Task: Pack the plum and the strawberry into the box. Step: Lift.\", \"done\": false, \"reason\": \"Servo reports HOLDING (gap=14.2); lift plum off table.\"}\n"
-        "Optional perception tool (only when unsure where a subtle object is):\n"
-        "  {\"tool\": \"detect_objects\", \"camera\": \"scene\", \"queries\": [\"plum\", \"brown box\"]}\n"
-        "Respond with strict JSON only."
-    )
-
-
-_SYSTEM_PROMPT = build_system_prompt()
+_SYSTEM_PROMPT = (
+    "You are System 2, the visual task orchestrator for a 6-DOF SO-101 tabletop robot arm. "
+    "You receive the live overhead scene camera image (and optionally scene_projected showing "
+    "SmolVLA's predicted future gripper path from cyan to magenta), the wrist camera image, "
+    "the overall task instruction, elapsed time, current joint positions, and previous subtasks. "
+    "Inspect the images carefully to see what is on the table, what is already in the container, "
+    "and whether SmolVLA's predicted path is aiming at the right object. Output ONE concise, "
+    "concrete low-level instruction for the System 1 VLA policy to execute next "
+    "(for example: 'Pick up the strawberry and place it into the brown box.'). "
+    "Respond with strict JSON only: "
+    '{"subtask": "<short imperative instruction>", "done": false, "reason": "<brief visual reason>"}'
+)
 
 
 @dataclass(frozen=True)
@@ -91,7 +79,6 @@ class DeepSeekPlanner:
         include_images: bool = True,
         jpeg_quality: int = 85,
         transport: Callable[[str, dict[str, str], dict[str, Any]], dict[str, Any]] | None = None,
-        perception_tool: Any = None,
     ) -> None:
         self._api_key = api_key if api_key is not None else os.environ.get("DEEPSEEK_API_KEY", "")
         self._base_url = (
@@ -108,7 +95,6 @@ class DeepSeekPlanner:
         self._include_images = bool(include_images)
         self._jpeg_quality = int(jpeg_quality)
         self._transport = transport
-        self._perception_tool = perception_tool
 
         if not self._api_key and self._transport is None:
             raise RuntimeError(
@@ -158,7 +144,6 @@ class DeepSeekPlanner:
         joint_summary: str,
         history: list[str],
         camera_images: dict[str, np.ndarray] | None = None,
-        servo_summary: str = "",
     ) -> DeepSeekPlan:
         """Ask DeepSeek (with live camera images + joints) for the next low-level subtask."""
         history_text = ", ".join(history[-6:]) if history else "none yet"
@@ -167,9 +152,7 @@ class DeepSeekPlanner:
             f"Elapsed time: {elapsed_s:.1f}s\n"
             f"Current joints (LeRobot units): {joint_summary}\n"
             f"Previous subtasks issued: {history_text}\n"
-            + (f"Servo grasp check: {servo_summary}\n" if servo_summary else "")
-            + (f"Recent perception memory: {json.dumps(self._perception_tool.memory.summary(elapsed_s))}\n" if self._perception_tool is not None and self._perception_tool.memory.summary(elapsed_s) else "")
-            + "Inspect the camera views and return the next menu-formatted subtask JSON (or call detect_objects)."
+            "Inspect the camera views and return the next single-step subtask JSON."
         )
         url = f"{self._base_url}/v1/chat/completions"
         headers = {
@@ -204,20 +187,6 @@ class DeepSeekPlanner:
                     detail = ""
                 raise RuntimeError(f"DeepSeek HTTP {exc.code}: {detail or exc.reason}") from exc
         content = resp["choices"][0]["message"].get("content") or ""
-        if self._perception_tool is not None and camera_images:
-            try:
-                maybe = json.loads(content.strip().strip("`"))
-            except Exception:
-                maybe = None
-            if isinstance(maybe, dict) and maybe.get("tool") == "detect_objects":
-                cam = str(maybe.get("camera", "scene"))
-                img = camera_images[cam] if cam in camera_images else camera_images.get("scene")
-                queries = [str(q) for q in maybe.get("queries", []) if str(q).strip()]
-                dets = self._perception_tool.detect(img, queries, camera=cam, t=elapsed_s) if (img is not None and queries) else []
-                payload["messages"].append({"role": "assistant", "content": content})
-                payload["messages"].append({"role": "user", "content": f"Tool detect_objects({cam}) result: {json.dumps(dets)}. Now return the final subtask JSON."})
-                resp2 = self._post_json(url, headers, payload)
-                content = resp2["choices"][0]["message"].get("content") or ""
         return _parse_plan(content, fallback=task_instruction)
 
 
@@ -257,8 +226,6 @@ class DeepSeekSmolVLALeader:
         replan_interval_s: float = 6.0,
         async_replan: bool = True,
         on_phase: Callable[[float, str, str], None] | None = None,
-        gripper_signals_provider: Callable[[], dict[str, float]] | None = None,
-        servo_checker: Any = None,
     ) -> None:
         self._planner = planner
         self._vla = vla
@@ -267,12 +234,6 @@ class DeepSeekSmolVLALeader:
         self._replan_interval_s = max(0.5, float(replan_interval_s))
         self._async_replan = bool(async_replan)
         self._on_phase = on_phase
-        self._gripper_signals_provider = gripper_signals_provider
-        if servo_checker is None and gripper_signals_provider is not None:
-            from robot_agent.sim.servo_check import ServoGraspChecker
-            servo_checker = ServoGraspChecker()
-        self._servo_checker = servo_checker
-        self._last_servo_summary = ""
         self._next_plan_t: float = 0.0
         self._history: list[str] = []
         self._generation: int = 0
@@ -292,9 +253,6 @@ class DeepSeekSmolVLALeader:
         self._history = []
         self._last_projected_scene = None
         self._pending_future = None
-        self._last_servo_summary = ""
-        if self._servo_checker is not None:
-            self._servo_checker.reset()
         self._vla.reset()
 
     def close(self) -> None:
@@ -362,9 +320,6 @@ class DeepSeekSmolVLALeader:
 
     def get_action(self, t: float) -> dict[str, float]:
         """Periodically replan with visual DeepSeek (non-blocking by default), then step SmolVLA."""
-        if self._gripper_signals_provider is not None and self._servo_checker is not None:
-            sig = self._gripper_signals_provider()
-            self._last_servo_summary = self._servo_checker.update(sig["cmd"], sig["actual"], sig["force"]).summary()
         self._poll_pending(t)
 
         if t >= self._next_plan_t and self._pending_future is None:
@@ -385,7 +340,6 @@ class DeepSeekSmolVLALeader:
                     joint_summary=joint_summary,
                     history=history_snapshot,
                     camera_images=cameras,
-                    servo_summary=self._last_servo_summary,
                 )
             else:
                 try:
@@ -395,7 +349,6 @@ class DeepSeekSmolVLALeader:
                         joint_summary=joint_summary,
                         history=history_snapshot,
                         camera_images=cameras,
-                        servo_summary=self._last_servo_summary,
                     )
                     self._apply_plan(plan, t)
                 except (

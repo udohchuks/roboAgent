@@ -23,7 +23,6 @@ run-task = "robot_agent.tools.run_task:main"
 collect-raw = "robot_agent.tools.collect_raw:main"
 audit-labels = "robot_agent.tools.audit_labels:main"
 export-dataset = "robot_agent.tools.export_dataset:main"
-step-eval = "robot_agent.tools.step_eval:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -302,7 +302,6 @@ def run_episode_cli(argv: list[str] | None = None) -> int:
                     task_instruction=episode.instruction,
                     replan_interval_s=args.replan_interval,
                     on_phase=_on_phase,
-                    gripper_signals_provider=follower.gripper_signals,
                 )
             else:
                 leader = vla

@@ -134,6 +134,60 @@ def anchor_depth_to_table_plane(
     return (d * scale).astype(np.float32, copy=False), scale
 
 
+def ray_plane_intersect_z(
+    u: float,
+    v: float,
+    cam: CameraModel,
+    plane_z: float,
+) -> tuple[np.ndarray, float] | None:
+    """Intersect calibrated camera ray through pixel ``(u, v)`` with horizontal plane ``z = plane_z``.
+
+    Returns ``(world_xyz, depth_along_cam_z)`` or ``None`` if the ray does not descend to ``plane_z``.
+    """
+    if float(cam.pos[2]) <= float(plane_z) + 0.015:
+        return None
+    ray_cam = np.array([(float(u) - cam.cx) / cam.fx, (cam.cy - float(v)) / cam.fy, -1.0], dtype=np.float64)
+    ray_w = cam.rot @ ray_cam
+    if float(ray_w[2]) >= -0.15:
+        return None
+    d_hit = (float(plane_z) - float(cam.pos[2])) / float(ray_w[2])
+    if not np.isfinite(d_hit) or d_hit <= 0.02 or d_hit > 3.0:
+        return None
+    return cam.pos + d_hit * ray_w, float(d_hit)
+
+
+def anchor_depth_at_point(
+    depth_m: np.ndarray,
+    cam: CameraModel,
+    u: float,
+    v: float,
+    plane_z: float,
+    *,
+    patch_radius: int = 3,
+    scale_bounds: tuple[float, float] = (0.45, 2.0),
+) -> tuple[np.ndarray, float]:
+    """Anchor close-up monocular depth scale at pixel ``(u, v)`` using known surface height ``plane_z``.
+
+    Prevents close-up wrist cameras (where the target object fills most of the frame)
+    from mis-anchoring the object top surface to ``table_z``.
+    """
+    hit = ray_plane_intersect_z(u, v, cam, plane_z)
+    if hit is None:
+        return depth_m.astype(np.float32, copy=False), 1.0
+    _, d_hit = hit
+    d = np.asarray(depth_m, dtype=np.float64)
+    h, w = d.shape[:2]
+    cu = int(np.clip(round(float(u)), 0, w - 1))
+    cv = int(np.clip(round(float(v)), 0, h - 1))
+    patch = d[max(0, cv - patch_radius) : min(h, cv + patch_radius + 1), max(0, cu - patch_radius) : min(w, cu + patch_radius + 1)]
+    valid = patch[np.isfinite(patch) & (patch > 0.02)]
+    if valid.size == 0:
+        return depth_m.astype(np.float32, copy=False), 1.0
+    d_raw = float(np.median(valid))
+    scale = float(np.clip(d_hit / d_raw, scale_bounds[0], scale_bounds[1]))
+    return (d * scale).astype(np.float32, copy=False), scale
+
+
 class DA3MetricDepth:
     """Lazy-loaded Depth Anything 3 Metric Large estimator for scene and wrist cameras."""
 

@@ -87,7 +87,7 @@ def estimate_local_grasp_pose(
         & (xy_dist <= 0.060)
     )
     elev = patch[mask]
-    if len(elev) < 25:
+    if len(elev) < 20:
         return float(fallback_yaw), float(default_width_m)
 
     xy = elev[:, :2]
@@ -100,7 +100,7 @@ def estimate_local_grasp_pose(
         np.clip(np.percentile(proj_minor, 90.0) - np.percentile(proj_minor, 10.0), 0.015, 0.085)
     )
 
-    if eigvals[0] <= 1e-9 or math.sqrt(eigvals[1] / eigvals[0]) < 1.4:
+    if eigvals[0] <= 1e-9 or math.sqrt(eigvals[1] / eigvals[0]) < 1.25:
         return float(fallback_yaw), est_width_m
 
     yaw = math.atan2(float(minor[1]), float(minor[0]))

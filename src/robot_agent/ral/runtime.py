@@ -19,10 +19,16 @@ from robot_agent.ral.contracts import (
     CameraModel,
     GraspState,
     Point2D,
+    Point3D,
     SkillGoal,
     SkillKind,
 )
-from robot_agent.ral.depth import DA3MetricDepth
+from robot_agent.ral.depth import (
+    DA3MetricDepth,
+    anchor_depth_at_point,
+    depth_to_world_xyz,
+    ray_plane_intersect_z,
+)
 from robot_agent.ral.reasoner import Molmo2ERReasoner, parse_instruction_items
 from robot_agent.ral.safety import (
     ExecutionBudget,
@@ -312,9 +318,12 @@ class OpenRALLiteRuntime:
 
             miss = budget.tick(
                 self.hal.ee_xyz(),
-                target_xyz=goal.target_xyz if goal.stop_on_settle else None,
+                target_xyz=goal.target_xyz if (goal.stop_on_settle or goal.kind in (SkillKind.APPROACH, SkillKind.TRANSFER)) else None,
+                arrive_3d_tol_m=0.025 if goal.kind in (SkillKind.APPROACH, SkillKind.TRANSFER) else None,
             )
             if miss is not None:
+                if miss.kind == "arrived":
+                    break
                 if miss.kind == "settled" and goal.stop_on_settle:
                     break
                 if miss.kind == "deadline_exceeded":
@@ -380,19 +389,34 @@ class OpenRALLiteRuntime:
                         "raw": raw_s,
                     }
                 )
-                if pt3d is None:
+                if pt3d is None or float(pt3d.xyz[0]) < 0.03 or float(np.linalg.norm(pt3d.xyz[:2])) > 0.45:
                     continue
 
-                approach_z = max(world.table_z + 0.08, float(pt3d.xyz[2]) + 0.08)
+                # Estimate narrow-axis orientation and width directly from tabletop-anchored scene 3D
+                base_yaw = math.atan2(float(pt3d.grasp_xyz[1]), float(pt3d.grasp_xyz[0]))
+                grasp_yaw, est_width_m = (
+                    estimate_local_grasp_pose(
+                        world.xyz_scene,
+                        scene_pt,
+                        table_z=world.table_z,
+                        fallback_yaw=base_yaw,
+                        radius_px=45,
+                    )
+                    if scene_pt is not None and world.xyz_scene is not None
+                    else (base_yaw, 0.040)
+                )
+
+                approach_z = max(world.table_z + 0.12, float(pt3d.xyz[2]) + 0.10)
                 approach_xyz = np.array([pt3d.grasp_xyz[0], pt3d.grasp_xyz[1], approach_z], dtype=np.float64)
                 _, _, obs, t = self._execute_skill(
                     SkillGoal(
                         kind=SkillKind.APPROACH,
                         instruction=f"Task: {instruction} Step: Move above the {item}.",
                         target_xyz=approach_xyz,
-                        min_z_floor=world.table_z + 0.04,
+                        yaw_rad=grasp_yaw,
+                        min_z_floor=world.table_z + 0.09,
                         grip_cmd=80.0,
-                        max_steps=65,
+                        max_steps=95,
                     ),
                     obs=obs,
                     t=t,
@@ -405,29 +429,41 @@ class OpenRALLiteRuntime:
                     status_fn=status_fn,
                 )
 
-                # 2. Close-up wrist pointing + tabletop-anchored DA3METRIC-LARGE 3D refinement & local PCA pose
-                world.update_wrist(
-                    self.depth.predict_world_xyz(
-                        obs["wrist"], self.hal.camera_model("wrist"), table_z=world.table_z
-                    )
-                )
-                wrist_pt, raw_w = self.reasoner.point_grasp(item, obs["wrist"], camera="wrist", attempt=attempt)
+                # 2. Close-up wrist pointing + object-height ray-plane refinement & local 3D PCA
                 grasp_pt = pt3d
-                base_yaw = math.atan2(float(pt3d.grasp_xyz[1]), float(pt3d.grasp_xyz[0]))
-                grasp_yaw = base_yaw
-                est_width_m = 0.040
-                if wrist_pt is not None and world.xyz_wrist is not None:
-                    w_pt3d = lift_point_to_3d(world.xyz_wrist, wrist_pt, table_z=world.table_z)
-                    if (
-                        w_pt3d is not None
-                        and float(np.linalg.norm(w_pt3d.xyz[:2] - pt3d.xyz[:2])) <= 0.08
-                        and w_pt3d.height_m <= 0.14
-                    ):
-                        grasp_pt = w_pt3d
-                        base_yaw = math.atan2(float(w_pt3d.grasp_xyz[1]), float(w_pt3d.grasp_xyz[0]))
-                        grasp_yaw, est_width_m = estimate_local_grasp_pose(
-                            world.xyz_wrist, wrist_pt, table_z=world.table_z, fallback_yaw=base_yaw
-                        )
+                wrist_pt = None
+                raw_w = "SKIPPED_NOT_OVER_TARGET"
+                ee_xy_err = float(np.linalg.norm(self.hal.ee_xyz()[:2] - pt3d.xyz[:2]))
+                if ee_xy_err <= 0.07:
+                    cam_w = self.hal.camera_model("wrist")
+                    wrist_pt, raw_w = self.reasoner.point_grasp(item, obs["wrist"], camera="wrist", attempt=attempt)
+                    if wrist_pt is not None:
+                        hit = ray_plane_intersect_z(wrist_pt.u, wrist_pt.v, cam_w, float(pt3d.xyz[2]))
+                        if hit is not None:
+                            w_surf, _ = hit
+                            if float(np.linalg.norm(w_surf[:2] - pt3d.xyz[:2])) <= 0.06:
+                                surf_z = float(pt3d.xyz[2])
+                                g_z = float(world.table_z) + 0.5 * max(0.0, surf_z - float(world.table_z))
+                                grasp_pt = Point3D(
+                                    xyz=np.array([w_surf[0], w_surf[1], surf_z], dtype=np.float64),
+                                    grasp_xyz=np.array([w_surf[0], w_surf[1], g_z], dtype=np.float64),
+                                    table_z=world.table_z,
+                                    camera="wrist",
+                                    label=item,
+                                )
+                                dm_w_raw = self.depth.predict_metric(obs["wrist"], cam_w)
+                                dm_w_cal, _ = anchor_depth_at_point(
+                                    dm_w_raw, cam_w, wrist_pt.u, wrist_pt.v, surf_z
+                                )
+                                world.update_wrist(depth_to_world_xyz(dm_w_cal, cam_w))
+                                grasp_yaw, est_width_m = estimate_local_grasp_pose(
+                                    world.xyz_wrist,
+                                    wrist_pt,
+                                    table_z=world.table_z,
+                                    fallback_yaw=grasp_yaw,
+                                    radius_px=120,
+                                    default_width_m=est_width_m,
+                                )
 
                 # Account for SO-101 physical asymmetric fixed-jaw geometry on descent
                 jaw_xy = apply_asymmetric_jaw_offset(grasp_pt.grasp_xyz[:2], grasp_yaw, est_width_m)
@@ -515,14 +551,20 @@ class OpenRALLiteRuntime:
                     picked = True
                     break
 
-                # Hold current pose while opening before next Molmo2-ER visual re-point
+                # Lift and retract slightly while opening so the gripper clears the view before retry
+                cur_ee = self.hal.ee_xyz()
+                retract_xyz = np.array(
+                    [max(0.10, float(cur_ee[0]) - 0.04), float(cur_ee[1]), max(world.table_z + 0.14, float(cur_ee[2]) + 0.05)],
+                    dtype=np.float64,
+                )
                 _, _, obs, t = self._execute_skill(
                     SkillGoal(
                         kind=SkillKind.RELEASE,
                         instruction=f"Task: {instruction} Step: Open the gripper.",
-                        target_xyz=self.hal.ee_xyz(),
+                        target_xyz=retract_xyz,
+                        min_z_floor=world.table_z + 0.09,
                         grip_cmd=80.0,
-                        max_steps=18,
+                        max_steps=24,
                     ),
                     obs=obs,
                     t=t,

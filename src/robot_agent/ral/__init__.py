@@ -13,9 +13,11 @@ from robot_agent.ral.contracts import (
 )
 from robot_agent.ral.depth import (
     DA3MetricDepth,
+    anchor_depth_at_point,
     anchor_depth_to_table_plane,
     canonical_to_metric_depth,
     depth_to_world_xyz,
+    ray_plane_intersect_z,
 )
 from robot_agent.ral.reasoner import Molmo2ERReasoner, parse_instruction_items, parse_molmo2_points
 from robot_agent.ral.runtime import EpisodeResult, OpenRALLiteRuntime, SimHAL, draw_debug_frame
@@ -60,6 +62,7 @@ __all__ = [
     "SkillKind",
     "SteerConfig",
     "WorldState",
+    "anchor_depth_at_point",
     "anchor_depth_to_table_plane",
     "apply_asymmetric_jaw_offset",
     "canonical_to_metric_depth",
@@ -74,5 +77,6 @@ __all__ = [
     "parse_instruction_items",
     "parse_molmo2_points",
     "path_clearance_z",
+    "ray_plane_intersect_z",
     "residual_steer",
 ]

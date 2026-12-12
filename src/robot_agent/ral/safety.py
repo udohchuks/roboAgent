@@ -322,13 +322,25 @@ class ExecutionBudget:
         allow_settle_after: int = 18,
         target_xyz: np.ndarray | None = None,
         goal_z_tol_m: float = 0.018,
+        goal_xy_tol_m: float = 0.035,
+        arrive_3d_tol_m: float | None = None,
     ) -> BudgetMiss | None:
-        """Advance budget by one tick; return a BudgetMiss on settle or deadline expiry."""
+        """Advance budget by one tick; return a BudgetMiss on arrival, settle, or deadline expiry."""
         self.steps += 1
         cur = np.asarray(ee_xyz, dtype=np.float64)
+        if (
+            target_xyz is not None
+            and len(target_xyz) >= 3
+            and arrive_3d_tol_m is not None
+            and self.steps >= 10
+            and float(np.linalg.norm(cur - target_xyz[:3])) <= float(arrive_3d_tol_m)
+        ):
+            return BudgetMiss("arrived", self.steps, "end-effector arrived within target tolerance")
         near_goal = True
         if target_xyz is not None and len(target_xyz) >= 3:
-            near_goal = float(cur[2]) <= float(target_xyz[2]) + float(goal_z_tol_m)
+            xy_ok = float(np.linalg.norm(cur[:2] - target_xyz[:2])) <= float(goal_xy_tol_m)
+            z_ok = float(cur[2]) <= float(target_xyz[2]) + float(goal_z_tol_m)
+            near_goal = xy_ok and z_ok
         if self._prev_ee is not None and self.steps >= allow_settle_after and near_goal:
             if float(np.linalg.norm(cur - self._prev_ee)) < self.settle_tol_m:
                 self._still_streak += 1

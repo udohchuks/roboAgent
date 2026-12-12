@@ -22,6 +22,7 @@ from robot_agent.ral import (
     ServoGraspGate,
     SimHAL,
     SteerConfig,
+    anchor_depth_at_point,
     anchor_depth_to_table_plane,
     apply_asymmetric_jaw_offset,
     canonical_to_metric_depth,
@@ -35,6 +36,7 @@ from robot_agent.ral import (
     parse_instruction_items,
     parse_molmo2_points,
     path_clearance_z,
+    ray_plane_intersect_z,
     residual_steer,
 )
 from robot_agent.sim.config import load_scene_config
@@ -116,6 +118,16 @@ def test_da3_canonical_focal_and_mujoco_backprojection_roundtrip():
     assert scale == pytest.approx(1.0 / 1.30, rel=5e-3)
     xyz_cal = depth_to_world_xyz(anchored_d, scam)
     assert float(np.median(xyz_cal[obj_patch, 2])) == pytest.approx(hal.table_z + 0.03, abs=3e-3)
+
+    # Verify ray_plane_intersect_z and object-height wrist depth anchoring
+    hit = ray_plane_intersect_z(scam.cx, scam.cy, scam, hal.table_z + 0.03)
+    assert hit is not None
+    hit_xyz, hit_d = hit
+    assert float(hit_xyz[2]) == pytest.approx(hal.table_z + 0.03, abs=1e-6)
+    d_biased_pt = np.full((scam.height, scam.width), hit_d * 1.40, dtype=np.float32)
+    d_fixed_pt, s_pt = anchor_depth_at_point(d_biased_pt, scam, scam.cx, scam.cy, hal.table_z + 0.03)
+    assert s_pt == pytest.approx(1.0 / 1.40, rel=1e-3)
+    assert float(d_fixed_pt[round(scam.cy), round(scam.cx)]) == pytest.approx(hit_d, rel=1e-3)
     follower.close()
 
 

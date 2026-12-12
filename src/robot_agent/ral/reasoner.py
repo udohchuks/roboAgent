@@ -161,7 +161,7 @@ def parse_supervisor_decision(
         if key:
             fields[key] = val
 
-    # Parse PHASE
+    # Parse PHASE (constrained by verified hardware gripper state so 4B VLM cannot mix empty/carry phases)
     phase_str = re.sub(r"[^a-z_]", "", fields.get("phase", "").lower().replace(" ", "_").replace("-", "_"))
     phase_found = phase_str in _PHASE_ALIASES
     if phase_found:
@@ -169,7 +169,14 @@ def parse_supervisor_decision(
     elif re.search(r"\bdone\b", raw.lower()):
         phase = None
     else:
-        phase = SkillKind.TRANSFER if servo_state == GraspState.HOLDING else SkillKind.APPROACH
+        phase = SkillKind.LIFT if servo_state == GraspState.HOLDING else SkillKind.APPROACH
+
+    if servo_state == GraspState.HOLDING:
+        if phase not in (SkillKind.LIFT, SkillKind.TRANSFER, SkillKind.LOWER_PLACE, SkillKind.RELEASE):
+            phase = SkillKind.TRANSFER
+    else:
+        if phase in (SkillKind.LIFT, SkillKind.TRANSFER, SkillKind.LOWER_PLACE, SkillKind.RELEASE):
+            phase = SkillKind.APPROACH
 
     # Parse ITEM
     item_raw = fields.get("item", "").lower()
@@ -407,33 +414,65 @@ class Molmo2ERReasoner:
         gripper_actual: float,
         gripper_force: float,
         ee_height_cm: float,
+        target_xy_err_cm: float | None = None,
+        target_z_above_cm: float | None = None,
+        box_xy_err_cm: float | None = None,
+        moved_cm: float | None = None,
         history: list[str] | None = None,
         default_item: str | None = None,
     ) -> SupervisorDecision:
-        """Observe both live cameras + hardware servo state and choose SmolVLA's next step."""
+        """Observe both live cameras + verified geometry & servo state to supervise SmolVLA."""
         hist_text = "\n".join(f"  - {h}" for h in (history or [])[-4:]) or "  - (episode start)"
-        prompt = (
-            "Image 1 is the overhead tabletop camera. Image 2 is the gripper wrist camera.\n"
-            f"Task: {instruction}\n"
-            f"Requested items: {items}\n"
-            f"Hardware gripper sensor: state={servo_state.value}, opening={gripper_actual:.0f}/100, force={gripper_force:.2f}\n"
-            f"End-effector height above table: {ee_height_cm:.1f} cm\n"
-            f"Recent turns:\n{hist_text}\n\n"
-            "You supervise SmolVLA, a trained visuomotor policy that controls both the robot arm and gripper.\n"
-            "Look carefully at both images and decide the next step for SmolVLA:\n"
-            "- If gripper state is OPEN or EMPTY (not holding an item): pick a requested item still outside the wooden box:\n"
-            "  APPROACH (move above it, HEIGHT_CM 8-12) -> LOWER (descend onto it when centered in Image 2, HEIGHT_CM 0-2) -> CLOSE (let SmolVLA close on it, HEIGHT_CM 0).\n"
-            "  If a previous CLOSE ended EMPTY, re-APPROACH or adjust HEIGHT_CM and ASSIST.\n"
-            "- If gripper state is HOLDING (or CLOSING with force): carry the held item into the wooden box:\n"
-            "  LIFT (HEIGHT_CM 10-12) -> TRANSFER (move over empty spot in box, HEIGHT_CM 10-14) -> PLACE (lower into box, HEIGHT_CM 2-4) -> RELEASE (open gripper, HEIGHT_CM 2-4).\n"
-            "- After releasing inside the box, use RETREAT (HEIGHT_CM 10-12) or APPROACH the next unpacked item.\n"
-            "- Output PHASE: DONE only when every requested item is sitting inside the wooden box.\n\n"
-            "Reply with EXACTLY these 5 lines and nothing else:\n"
-            "PHASE: <APPROACH | LOWER | CLOSE | LIFT | TRANSFER | PLACE | RELEASE | RETREAT | DONE>\n"
-            "ITEM: <item name from requested items, or none>\n"
-            "ASSIST: <none | light | medium | strong>\n"
-            "HEIGHT_CM: <0 to 14>\n"
-            "DURATION_S: <0.8 to 2.5>"
-        )
+        geom_parts = [f"ee_height={ee_height_cm:.1f}cm"]
+        if target_xy_err_cm is not None:
+            geom_parts.append(f"item_xy_err={target_xy_err_cm:.1f}cm")
+        if target_z_above_cm is not None:
+            geom_parts.append(f"z_above_item={target_z_above_cm:.1f}cm")
+        if box_xy_err_cm is not None:
+            geom_parts.append(f"box_xy_err={box_xy_err_cm:.1f}cm")
+        if moved_cm is not None:
+            geom_parts.append(f"last_move={moved_cm:.1f}cm")
+        geom_line = ", ".join(geom_parts)
+
+        if servo_state == GraspState.HOLDING:
+            prompt = (
+                "Image 1 is the overhead tabletop camera. Image 2 is the gripper wrist camera.\n"
+                f"Task: {instruction}\n"
+                f"Held item: {default_item or 'object'} (hardware servo CONFIRMS HOLDING, opening={gripper_actual:.0f}/100, force={gripper_force:.2f})\n"
+                f"Verified 3D geometry (DA3 + FK): {geom_line}\n"
+                f"Recent turns:\n{hist_text}\n\n"
+                "You supervise SmolVLA while carrying the held item into the wooden box:\n"
+                "- If ee_height < 8.5 cm: choose PHASE: LIFT, HEIGHT_CM: 11, ASSIST: medium.\n"
+                "- Else if box_xy_err is unknown or > 3.5 cm: choose PHASE: TRANSFER, HEIGHT_CM: 11, ASSIST: medium (strong if last_move < 2 cm).\n"
+                "- Else if ee_height > 5.0 cm: choose PHASE: PLACE, HEIGHT_CM: 3, ASSIST: medium.\n"
+                "- Else (over the box and low): choose PHASE: RELEASE, HEIGHT_CM: 3, ASSIST: none.\n\n"
+                "Reply with EXACTLY 5 lines:\n"
+                "PHASE: <LIFT | TRANSFER | PLACE | RELEASE>\n"
+                f"ITEM: {default_item or 'object'}\n"
+                "ASSIST: <none | light | medium | strong>\n"
+                "HEIGHT_CM: <2 to 14>\n"
+                "DURATION_S: <0.8 to 2.0>"
+            )
+        else:
+            prompt = (
+                "Image 1 is the overhead tabletop camera. Image 2 is the gripper wrist camera.\n"
+                f"Task: {instruction}\n"
+                f"Requested items: {items}\n"
+                f"Hardware gripper sensor: NOT HOLDING (state={servo_state.value}, opening={gripper_actual:.0f}/100)\n"
+                f"Verified 3D geometry (DA3 + FK): {geom_line}\n"
+                f"Recent turns:\n{hist_text}\n\n"
+                "You supervise SmolVLA (controls arm + gripper) to pick ONE requested item still outside the wooden box:\n"
+                "- If all requested items are already inside the wooden box: PHASE: DONE.\n"
+                "- If item_xy_err is unknown or > 3.0 cm: PHASE: APPROACH, HEIGHT_CM: 10, ASSIST: medium (strong if last_move < 2 cm).\n"
+                "- Else if z_above_item > 2.5 cm: PHASE: LOWER, HEIGHT_CM: 0, ASSIST: medium.\n"
+                "- Else (aligned and low on the item): PHASE: CLOSE, HEIGHT_CM: 0, ASSIST: light.\n"
+                "- If the last turn was CLOSE and stayed EMPTY, choose PHASE: APPROACH with ASSIST: strong to re-align.\n\n"
+                "Reply with EXACTLY 5 lines:\n"
+                "PHASE: <APPROACH | LOWER | CLOSE | DONE>\n"
+                "ITEM: <exact item name from requested items, or none>\n"
+                "ASSIST: <light | medium | strong>\n"
+                "HEIGHT_CM: <0 to 12>\n"
+                "DURATION_S: <0.8 to 2.0>"
+            )
         raw = self._ask([scene_rgb, wrist_rgb], prompt, max_new_tokens=64)
         return parse_supervisor_decision(raw, items, servo_state, default_item=default_item)

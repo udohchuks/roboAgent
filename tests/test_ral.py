@@ -359,17 +359,10 @@ def test_openral_lite_runtime_full_cycle_with_trajectory_overlay():
             self.pending_chunk = self.last_chunk
             return cur
 
-    turn_counter = [0]
-
     def fake_reasoner(images, prompt):
         del images
-        if "You supervise SmolVLA" in prompt:
-            turn_counter[0] += 1
-            if turn_counter[0] == 1:
-                return "PHASE: APPROACH\nITEM: pear\nASSIST: light\nHEIGHT_CM: 10\nDURATION_S: 0.6"
-            if turn_counter[0] == 2:
-                return "PHASE: CLOSE\nITEM: pear\nASSIST: none\nHEIGHT_CM: 0\nDURATION_S: 0.6"
-            return "PHASE: DONE\nITEM: none\nASSIST: none\nHEIGHT_CM: 0\nDURATION_S: 0.5"
+        if "Remaining candidate items" in prompt:
+            return "pear"
         return '<points coords="1 1 500 500">pear</points>'
 
     step_ticks: list[float] = []
@@ -378,12 +371,12 @@ def test_openral_lite_runtime_full_cycle_with_trajectory_overlay():
     rt = OpenRALLiteRuntime(hal, DummyVLA(), reasoner, depth, record_frames=True)
     res = rt.run_episode(
         "Pack the pear into the box.",
-        max_turns=5,
+        max_attempts_per_item=1,
         on_step=step_ticks.append,
         status_fn=lambda t_now: f"t={t_now:.1f}",
     )
     assert res.grasp_attempts == 1
-    assert len(step_ticks) >= 24
+    assert len(step_ticks) > 50
     assert len(res.frames) == len(step_ticks)
     assert res.frames[0].shape == (480, 1280, 3)
 

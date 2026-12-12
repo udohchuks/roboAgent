@@ -356,8 +356,12 @@ class OpenRALLiteRuntime:
             scene_pt: Point2D | None = None
             wrist_pt: Point2D | None = None
             for attempt in range(1, max_attempts_per_item + 1):
-                # 1. Coarse overhead pointing + DA3METRIC-LARGE 3D lift
-                world.update_scene(self.depth.predict_world_xyz(obs["scene"], self.hal.camera_model("scene")))
+                # 1. Coarse overhead pointing + tabletop-anchored DA3METRIC-LARGE 3D lift
+                world.update_scene(
+                    self.depth.predict_world_xyz(
+                        obs["scene"], self.hal.camera_model("scene"), table_z=world.table_z
+                    )
+                )
                 scene_pt, raw_s = self.reasoner.point_grasp(item, obs["scene"], camera="scene", attempt=attempt)
                 pt3d = (
                     lift_point_to_3d(world.xyz_scene, scene_pt, table_z=world.table_z)
@@ -401,8 +405,12 @@ class OpenRALLiteRuntime:
                     status_fn=status_fn,
                 )
 
-                # 2. Close-up wrist pointing + DA3METRIC-LARGE 3D refinement & local PCA pose
-                world.update_wrist(self.depth.predict_world_xyz(obs["wrist"], self.hal.camera_model("wrist")))
+                # 2. Close-up wrist pointing + tabletop-anchored DA3METRIC-LARGE 3D refinement & local PCA pose
+                world.update_wrist(
+                    self.depth.predict_world_xyz(
+                        obs["wrist"], self.hal.camera_model("wrist"), table_z=world.table_z
+                    )
+                )
                 wrist_pt, raw_w = self.reasoner.point_grasp(item, obs["wrist"], camera="wrist", attempt=attempt)
                 grasp_pt = pt3d
                 base_yaw = math.atan2(float(pt3d.grasp_xyz[1]), float(pt3d.grasp_xyz[0]))
@@ -531,7 +539,11 @@ class OpenRALLiteRuntime:
                 continue
 
             # 4. Free-space box placement via Molmo2-ER + observed DA3 path clearance Z
-            world.update_scene(self.depth.predict_world_xyz(obs["scene"], self.hal.camera_model("scene")))
+            world.update_scene(
+                self.depth.predict_world_xyz(
+                    obs["scene"], self.hal.camera_model("scene"), table_z=world.table_z
+                )
+            )
             place_pt2d, raw_p = self.reasoner.point_place(item, obs["scene"])
             drop_pt = (
                 lift_point_to_3d(world.xyz_scene, place_pt2d, table_z=world.table_z)

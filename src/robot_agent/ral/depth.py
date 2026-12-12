@@ -69,6 +69,71 @@ def depth_to_world_xyz(depth_m: np.ndarray, cam: CameraModel) -> np.ndarray:
     return np.einsum("ij,hwj->hwi", cam.rot, p_cam) + cam.pos[None, None, :]
 
 
+def anchor_depth_to_table_plane(
+    depth_m: np.ndarray,
+    cam: CameraModel,
+    table_z: float,
+    *,
+    workspace_x: tuple[float, float] = (0.02, 0.45),
+    workspace_abs_y: float = 0.30,
+    min_inlier_frac: float = 0.20,
+    min_pixels: int = 400,
+    scale_bounds: tuple[float, float] = (0.45, 1.80),
+) -> tuple[np.ndarray, float]:
+    """Self-calibrate global monocular depth scale against the known tabletop plane.
+
+    Uses only calibrated camera extrinsics and the robot's physical tabletop height
+    (zero privileged object state). Downward camera rays intersecting ``z = table_z``
+    inside the robot's reachable tabletop footprint form a sharp scale-ratio mode
+    ``s = d_table / d_raw``, eliminating monocular domain scale drift while preserving
+    millimetre-accurate relative 3D object heights.
+    """
+    d = np.asarray(depth_m, dtype=np.float64)
+    if d.shape[:2] != (cam.height, cam.width) or float(cam.pos[2]) <= float(table_z) + 0.05:
+        return depth_m.astype(np.float32, copy=False), 1.0
+
+    us, vs = np.meshgrid(
+        np.arange(cam.width, dtype=np.float64),
+        np.arange(cam.height, dtype=np.float64),
+        indexing="xy",
+    )
+    ray_cam = np.stack(((us - cam.cx) / cam.fx, (cam.cy - vs) / cam.fy, -np.ones_like(d)), axis=-1)
+    ray_w = np.einsum("ij,hwj->hwi", cam.rot, ray_cam)
+
+    downward = ray_w[..., 2] < -0.15
+    safe_rz = np.where(downward, ray_w[..., 2], -1.0)
+    d_table = (float(table_z) - float(cam.pos[2])) / safe_rz
+    xy_table = cam.pos[:2][None, None, :] + d_table[..., None] * ray_w[..., :2]
+
+    mask = (
+        downward
+        & np.isfinite(d)
+        & (d > 0.04)
+        & (xy_table[..., 0] >= workspace_x[0])
+        & (xy_table[..., 0] <= workspace_x[1])
+        & (np.abs(xy_table[..., 1]) <= workspace_abs_y)
+    )
+    if int(np.count_nonzero(mask)) < min_pixels:
+        return depth_m.astype(np.float32, copy=False), 1.0
+
+    ratios = d_table[mask] / d[mask]
+    lo, hi = scale_bounds
+    ratios = ratios[(ratios >= lo) & (ratios <= hi)]
+    if ratios.size < min_pixels:
+        return depth_m.astype(np.float32, copy=False), 1.0
+
+    n_bins = max(20, round((hi - lo) / 0.005))
+    hist, edges = np.histogram(ratios, bins=n_bins, range=(lo, hi))
+    peak_i = int(np.argmax(hist))
+    s_peak = 0.5 * (float(edges[peak_i]) + float(edges[peak_i + 1]))
+    inliers = ratios[np.abs(ratios - s_peak) <= 0.025]
+    if inliers.size == 0 or (inliers.size / ratios.size) < min_inlier_frac:
+        return depth_m.astype(np.float32, copy=False), 1.0
+
+    scale = float(np.median(inliers))
+    return (d * scale).astype(np.float32, copy=False), scale
+
+
 class DA3MetricDepth:
     """Lazy-loaded Depth Anything 3 Metric Large estimator for scene and wrist cameras."""
 
@@ -87,6 +152,7 @@ class DA3MetricDepth:
         self.canonical_focal_px = float(canonical_focal_px)
         self._predictor_override = predictor_override
         self._model: Any = None
+        self.last_table_scale: dict[str, float] = {}
 
     def _ensure_loaded(self) -> None:
         if self._model is not None or self._predictor_override is not None:
@@ -120,17 +186,29 @@ class DA3MetricDepth:
         arr = np.squeeze(np.asarray(raw, dtype=np.float32))
         return arr[0] if arr.ndim == 3 else arr
 
-    def predict_metric(self, rgb: np.ndarray, cam: CameraModel) -> np.ndarray:
-        """Return metric depth map in metres aligned to ``cam`` resolution."""
+    def predict_metric(
+        self, rgb: np.ndarray, cam: CameraModel, *, table_z: float | None = None
+    ) -> np.ndarray:
+        """Return metric depth map in metres aligned to ``cam`` resolution.
+
+        When ``table_z`` is provided, anchors global monocular scale against the known
+        tabletop plane using only camera extrinsics (zero privileged object state).
+        """
         raw = self.predict_raw(rgb)
-        return canonical_to_metric_depth(
+        metric = canonical_to_metric_depth(
             raw,
             cam,
             canonical_focal_px=self.canonical_focal_px,
             process_res=self.process_res,
         )
+        if table_z is not None:
+            metric, scale = anchor_depth_to_table_plane(metric, cam, table_z)
+            self.last_table_scale[cam.name] = scale
+        return metric
 
-    def predict_world_xyz(self, rgb: np.ndarray, cam: CameraModel) -> np.ndarray:
+    def predict_world_xyz(
+        self, rgb: np.ndarray, cam: CameraModel, *, table_z: float | None = None
+    ) -> np.ndarray:
         """Return dense (H, W, 3) world-frame 3D point map for ``cam``."""
-        depth_m = self.predict_metric(rgb, cam)
+        depth_m = self.predict_metric(rgb, cam, table_z=table_z)
         return depth_to_world_xyz(depth_m, cam)

@@ -11,7 +11,12 @@ from robot_agent.ral.contracts import (
     SkillGoal,
     SkillKind,
 )
-from robot_agent.ral.depth import DA3MetricDepth, canonical_to_metric_depth, depth_to_world_xyz
+from robot_agent.ral.depth import (
+    DA3MetricDepth,
+    anchor_depth_to_table_plane,
+    canonical_to_metric_depth,
+    depth_to_world_xyz,
+)
 from robot_agent.ral.reasoner import Molmo2ERReasoner, parse_instruction_items, parse_molmo2_points
 from robot_agent.ral.runtime import EpisodeResult, OpenRALLiteRuntime, SimHAL, draw_debug_frame
 from robot_agent.ral.safety import (
@@ -55,6 +60,7 @@ __all__ = [
     "SkillKind",
     "SteerConfig",
     "WorldState",
+    "anchor_depth_to_table_plane",
     "apply_asymmetric_jaw_offset",
     "canonical_to_metric_depth",
     "close_ramp_schedule",

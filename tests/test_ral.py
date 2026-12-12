@@ -22,6 +22,7 @@ from robot_agent.ral import (
     ServoGraspGate,
     SimHAL,
     SteerConfig,
+    anchor_depth_to_table_plane,
     apply_asymmetric_jaw_offset,
     canonical_to_metric_depth,
     close_ramp_schedule,
@@ -90,6 +91,31 @@ def test_da3_canonical_focal_and_mujoco_backprojection_roundtrip():
 
     with pytest.raises(ValueError, match="does not match camera"):
         depth_to_world_xyz(np.zeros((10, 10), dtype=np.float32), cam_16_9)
+
+    # Verify zero-privilege tabletop-plane scale anchoring removes 1.30x monocular scale drift
+    scam = hal.camera_model("scene")
+    us, vs = np.meshgrid(
+        np.arange(scam.width, dtype=np.float64),
+        np.arange(scam.height, dtype=np.float64),
+        indexing="xy",
+    )
+    ray_c = np.stack(((us - scam.cx) / scam.fx, (scam.cy - vs) / scam.fy, -np.ones((scam.height, scam.width))), axis=-1)
+    ray_w = np.einsum("ij,hwj->hwi", scam.rot, ray_c)
+    true_d_table = (hal.table_z - scam.pos[2]) / np.minimum(ray_w[..., 2], -0.1)
+    # Simulate background floor outside tabletop (z=0.0) and raised objects (3 cm above table)
+    xy_tbl = scam.pos[:2][None, None, :] + true_d_table[..., None] * ray_w[..., :2]
+    on_table = (xy_tbl[..., 0] >= -0.15) & (xy_tbl[..., 0] <= 0.55) & (np.abs(xy_tbl[..., 1]) <= 0.35)
+    true_d_floor = (0.0 - scam.pos[2]) / np.minimum(ray_w[..., 2], -0.1)
+    true_d = np.where(on_table, true_d_table, true_d_floor)
+    obj_patch = (np.abs(xy_tbl[..., 0] - 0.20) < 0.03) & (np.abs(xy_tbl[..., 1] - 0.05) < 0.03)
+    true_d_obj = ((hal.table_z + 0.03) - scam.pos[2]) / np.minimum(ray_w[..., 2], -0.1)
+    true_d = np.where(obj_patch, true_d_obj, true_d)
+    biased_d = (true_d * 1.30).astype(np.float32)
+
+    anchored_d, scale = anchor_depth_to_table_plane(biased_d, scam, hal.table_z)
+    assert scale == pytest.approx(1.0 / 1.30, rel=5e-3)
+    xyz_cal = depth_to_world_xyz(anchored_d, scam)
+    assert float(np.median(xyz_cal[obj_patch, 2])) == pytest.approx(hal.table_z + 0.03, abs=3e-3)
     follower.close()
 
 

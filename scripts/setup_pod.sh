@@ -51,8 +51,9 @@ if [ "${NO_VLA:-0}" = "1" ]; then
     uv sync --no-cache --extra sim --extra dev --extra viz
 else
     uv sync --no-cache --extra sim --extra dev --extra viz --extra vla --extra ral
-    if ! uv run python -c "import depth_anything_3" 2>/dev/null; then
-        echo "  Installing Depth Anything 3 (DA3METRIC-LARGE)..."
+    if ! uv run python -c "from depth_anything_3.api import DepthAnything3" 2>/dev/null; then
+        echo "  Installing Depth Anything 3 (DA3METRIC-LARGE) and minimal runtime deps..."
+        uv pip install --no-cache omegaconf addict scipy trimesh "moviepy==1.0.3" imageio plyfile matplotlib pycolmap evo e3nn
         uv pip install --no-cache --no-deps "git+https://github.com/ByteDance-Seed/Depth-Anything-3.git"
     fi
 fi

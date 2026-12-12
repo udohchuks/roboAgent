@@ -96,8 +96,9 @@ def estimate_local_grasp_pose(
     eigvals, eigvecs = np.linalg.eigh(cov)
     minor = eigvecs[:, 0]
     proj_minor = centered @ minor
+    # Use 4th-96th percentile span (92% of body) so rectangular objects are not underestimated by 20%
     est_width_m = float(
-        np.clip(np.percentile(proj_minor, 90.0) - np.percentile(proj_minor, 10.0), 0.015, 0.085)
+        np.clip(np.percentile(proj_minor, 96.0) - np.percentile(proj_minor, 4.0), 0.015, 0.085)
     )
 
     if eigvals[0] <= 1e-9 or math.sqrt(eigvals[1] / eigvals[0]) < 1.25:

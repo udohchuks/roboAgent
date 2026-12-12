@@ -31,12 +31,12 @@ class SteerConfig:
     """Tuning for gentle residual XY/Z/yaw IK steering on top of SmolVLA."""
 
     enabled: bool = True
-    far_alpha: float = 0.35          # blend weight when error >= near_dist_m
-    near_alpha: float = 0.60         # peak blend weight inside fine-alignment zone
+    far_alpha: float = 0.72          # assist ceiling when policy drifts far off-target (>= near_dist_m)
+    near_alpha: float = 0.35         # gentle fine-alignment weight near the target (at peak_dist_m)
     deadband_m: float = 0.006        # fade to zero within 6 mm (SmolVLA keeps 100%)
-    near_dist_m: float = 0.060       # transition between far compass and fine alignment
-    peak_dist_m: float = 0.025       # error distance at which steering reaches near_alpha
-    max_residual_deg: float = 9.0    # per-tick cap on residual nudge (LeRobot degrees)
+    near_dist_m: float = 0.090       # error distance at which assist reaches far_alpha
+    peak_dist_m: float = 0.025       # error distance at which assist reaches near_alpha
+    max_residual_deg: float = 10.0   # per-tick cap on residual nudge (LeRobot degrees)
 
 
 @dataclass(frozen=True)

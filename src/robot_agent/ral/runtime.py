@@ -364,6 +364,55 @@ class OpenRALLiteRuntime:
             scene_pt: Point2D | None = None
             wrist_pt: Point2D | None = None
             for attempt in range(1, max_attempts_per_item + 1):
+                if not self.steer_cfg.enabled:
+                    # Pure SmolVLA baseline (--no-steer): skip DA3 & pointing, run policy directly
+                    for kind, step_txt, nsteps, carry in (
+                        (SkillKind.APPROACH, f"Move above the {item}.", 70, False),
+                        (SkillKind.LOWER, f"Lower to the {item}.", 55, False),
+                        (SkillKind.CLOSE, "Close the gripper.", 30, True),
+                        (SkillKind.LIFT, "Lift.", 45, True),
+                    ):
+                        _, st, obs, t = self._execute_skill(
+                            SkillGoal(
+                                kind=kind,
+                                instruction=f"Task: {instruction} Step: {step_txt}",
+                                max_steps=nsteps,
+                                smooth_carry=carry,
+                            ),
+                            obs=obs,
+                            t=t,
+                            alpha_samples=alpha_samples,
+                            frames=frames,
+                            scene_pt=None,
+                            wrist_pt=None,
+                            hud_prefix=f"VLA_ONLY {kind.value.upper()} {item}",
+                            on_step=on_step,
+                            status_fn=status_fn,
+                        )
+                    grasp_attempts += 1
+                    trace.append({"t": round(t, 1), "event": "grasp_check", "item": item, "attempt": attempt, "servo": st.value})
+                    if st == GraspState.HOLDING:
+                        grasp_passes += 1
+                        picked = True
+                        break
+                    _, _, obs, t = self._execute_skill(
+                        SkillGoal(
+                            kind=SkillKind.RELEASE,
+                            instruction=f"Task: {instruction} Step: Open the gripper.",
+                            max_steps=20,
+                        ),
+                        obs=obs,
+                        t=t,
+                        alpha_samples=alpha_samples,
+                        frames=frames,
+                        scene_pt=None,
+                        wrist_pt=None,
+                        hud_prefix=f"VLA_ONLY RETRY {item}",
+                        on_step=on_step,
+                        status_fn=status_fn,
+                    )
+                    continue
+
                 # 1. Coarse overhead pointing + tabletop-anchored DA3METRIC-LARGE 3D lift
                 world.update_scene(
                     self.depth.predict_world_xyz(
@@ -400,11 +449,13 @@ class OpenRALLiteRuntime:
                         table_z=world.table_z,
                         fallback_yaw=base_yaw,
                         radius_px=45,
+                        min_elev_m=0.004,
                     )
                     if scene_pt is not None and world.xyz_scene is not None
                     else (base_yaw, 0.040)
                 )
 
+                # Keep yaw unlocked during high-altitude APPROACH so wrist-roll limits never block travel
                 approach_z = max(world.table_z + 0.12, float(pt3d.xyz[2]) + 0.10)
                 approach_xyz = np.array([pt3d.grasp_xyz[0], pt3d.grasp_xyz[1], approach_z], dtype=np.float64)
                 _, _, obs, t = self._execute_skill(
@@ -412,7 +463,7 @@ class OpenRALLiteRuntime:
                         kind=SkillKind.APPROACH,
                         instruction=f"Task: {instruction} Step: Move above the {item}.",
                         target_xyz=approach_xyz,
-                        yaw_rad=grasp_yaw,
+                        yaw_rad=None,
                         min_z_floor=world.table_z + 0.09,
                         grip_cmd=80.0,
                         max_steps=95,
@@ -461,6 +512,7 @@ class OpenRALLiteRuntime:
                                     table_z=world.table_z,
                                     fallback_yaw=grasp_yaw,
                                     radius_px=120,
+                                    min_elev_m=0.003,
                                     default_width_m=est_width_m,
                                 )
 
@@ -579,6 +631,33 @@ class OpenRALLiteRuntime:
             if not picked:
                 continue
 
+            if not self.steer_cfg.enabled:
+                for kind, step_txt, nsteps, carry in (
+                    (SkillKind.TRANSFER, "Move over the box.", 80, True),
+                    (SkillKind.LOWER_PLACE, "Lower into the box.", 35, True),
+                    (SkillKind.RELEASE, "Open the gripper.", 24, True),
+                    (SkillKind.RETREAT, "Back off.", 32, False),
+                ):
+                    _, _, obs, t = self._execute_skill(
+                        SkillGoal(
+                            kind=kind,
+                            instruction=f"Task: {instruction} Step: {step_txt}",
+                            max_steps=nsteps,
+                            smooth_carry=carry,
+                        ),
+                        obs=obs,
+                        t=t,
+                        alpha_samples=alpha_samples,
+                        frames=frames,
+                        scene_pt=None,
+                        wrist_pt=None,
+                        hud_prefix=f"VLA_ONLY {kind.value.upper()} {item}",
+                        on_step=on_step,
+                        status_fn=status_fn,
+                    )
+                world.mark_packed(item)
+                continue
+
             # 4. Free-space box placement via Molmo2-ER + observed DA3 path clearance Z
             world.update_scene(
                 self.depth.predict_world_xyz(
@@ -681,7 +760,7 @@ class OpenRALLiteRuntime:
             for kind, step_txt, tgt, z_fl, gcmd, nsteps in (
                 (SkillKind.LOWER_PLACE, "Lower into the box.", release_xyz, release_floor, 0.0, 35),
                 (SkillKind.RELEASE, "Open the gripper.", release_xyz, release_floor, 80.0, 22),
-                (SkillKind.RETREAT, "Back off.", transit_xyz, z_clear, 80.0, 32),
+                (SkillKind.RETREAT, "Back off.", transit_xyz, z_clear, 80.0, 45),
             ):
                 _, _, obs, t = self._execute_skill(
                     SkillGoal(

@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from robot_agent.ral.contracts import Point2D
+from robot_agent.ral.contracts import GraspState, Point2D, SkillKind, SupervisorDecision
 
 DEFAULT_MOLMO_ER_MODEL = "allenai/Molmo2-ER"
 
@@ -87,6 +87,135 @@ def parse_molmo2_points(
                     )
                 )
     return pts
+
+
+_ASSIST_LEVELS: dict[str, float] = {
+    "none": 0.0,
+    "off": 0.0,
+    "light": 0.25,
+    "low": 0.25,
+    "medium": 0.45,
+    "med": 0.45,
+    "strong": 0.65,
+    "high": 0.65,
+}
+
+_PHASE_ALIASES: dict[str, SkillKind | None] = {
+    "approach": SkillKind.APPROACH,
+    "move_above": SkillKind.APPROACH,
+    "lower": SkillKind.LOWER,
+    "descend": SkillKind.LOWER,
+    "close": SkillKind.CLOSE,
+    "grasp": SkillKind.CLOSE,
+    "grip": SkillKind.CLOSE,
+    "lift": SkillKind.LIFT,
+    "transfer": SkillKind.TRANSFER,
+    "move_over_box": SkillKind.TRANSFER,
+    "carry": SkillKind.TRANSFER,
+    "place": SkillKind.LOWER_PLACE,
+    "lower_place": SkillKind.LOWER_PLACE,
+    "lower_into_box": SkillKind.LOWER_PLACE,
+    "release": SkillKind.RELEASE,
+    "open": SkillKind.RELEASE,
+    "drop": SkillKind.RELEASE,
+    "retreat": SkillKind.RETREAT,
+    "back_off": SkillKind.RETREAT,
+    "done": None,
+    "complete": None,
+    "finished": None,
+}
+
+
+def step_instruction_for(instruction: str, phase: SkillKind, item: str | None) -> str:
+    """Format the exact subtask instruction string SmolVLA was trained on."""
+    obj = item or "object"
+    step_map = {
+        SkillKind.APPROACH: f"Move above the {obj}.",
+        SkillKind.LOWER: f"Lower to the {obj}.",
+        SkillKind.CLOSE: "Close the gripper.",
+        SkillKind.LIFT: "Lift.",
+        SkillKind.TRANSFER: "Move over the box.",
+        SkillKind.LOWER_PLACE: "Lower into the box.",
+        SkillKind.RELEASE: "Open the gripper.",
+        SkillKind.RETREAT: "Back off.",
+    }
+    return f"Task: {instruction} Step: {step_map[phase]}"
+
+
+def parse_supervisor_decision(
+    raw: str,
+    items: list[str],
+    servo_state: GraspState,
+    *,
+    default_item: str | None = None,
+) -> SupervisorDecision:
+    """Parse key-value supervisor lines from Molmo2-ER into a typed ``SupervisorDecision``."""
+    fields: dict[str, str] = {}
+    for line in raw.splitlines():
+        cleaned = line.strip().strip("*` ")
+        if ":" not in cleaned:
+            continue
+        k, v = cleaned.split(":", 1)
+        key = re.sub(r"[^a-z_]", "", k.strip().lower())
+        val = v.strip().strip("*` ")
+        if key:
+            fields[key] = val
+
+    # Parse PHASE
+    phase_str = re.sub(r"[^a-z_]", "", fields.get("phase", "").lower().replace(" ", "_").replace("-", "_"))
+    phase_found = phase_str in _PHASE_ALIASES
+    if phase_found:
+        phase = _PHASE_ALIASES[phase_str]
+    elif re.search(r"\bdone\b", raw.lower()):
+        phase = None
+    else:
+        phase = SkillKind.TRANSFER if servo_state == GraspState.HOLDING else SkillKind.APPROACH
+
+    # Parse ITEM
+    item_raw = fields.get("item", "").lower()
+    item: str | None = None
+    for cand in items:
+        if re.search(rf"\b{re.escape(cand.lower())}\b", item_raw):
+            item = cand
+            break
+    if item is None and item_raw not in ("none", "n/a", ""):
+        for cand in items:
+            if cand.lower() in item_raw:
+                item = cand
+                break
+    if item is None and phase is not None:
+        item = default_item if default_item in items else (items[0] if items else None)
+
+    # Parse ASSIST
+    assist_raw = re.sub(r"[^a-z0-9.]", "", fields.get("assist", "").lower())
+    if assist_raw in _ASSIST_LEVELS:
+        assist_alpha = _ASSIST_LEVELS[assist_raw]
+    else:
+        m_num = _NUM_RE.search(assist_raw)
+        if m_num:
+            assist_alpha = float(np.clip(float(m_num.group(0)), 0.0, 0.70))
+        else:
+            assist_alpha = 0.0 if phase in (SkillKind.CLOSE, SkillKind.RELEASE) else 0.35
+
+    # Parse HEIGHT_CM
+    m_h = _NUM_RE.search(fields.get("height_cm", fields.get("height", "")))
+    if m_h:
+        height_cm = float(np.clip(float(m_h.group(0)), 0.0, 15.0))
+    else:
+        height_cm = 10.0 if phase in (SkillKind.APPROACH, SkillKind.LIFT, SkillKind.TRANSFER, SkillKind.RETREAT) else 0.0
+
+    # Parse DURATION_S
+    m_d = _NUM_RE.search(fields.get("duration_s", fields.get("duration", "")))
+    duration_s = float(np.clip(float(m_d.group(0)), 0.5, 3.0)) if m_d else 1.5
+
+    return SupervisorDecision(
+        phase=phase,
+        item=item,
+        assist_alpha=assist_alpha,
+        height_cm=height_cm,
+        duration_s=duration_s,
+        raw=raw,
+    )
 
 
 def parse_instruction_items(instruction: str) -> list[str]:
@@ -266,3 +395,45 @@ class Molmo2ERReasoner:
         med = np.median(uvs, axis=0)
         best_idx = int(np.argmin(np.linalg.norm(uvs - med[None, :], axis=1)))
         return pts[best_idx], raw
+
+    def supervise(
+        self,
+        instruction: str,
+        scene_rgb: np.ndarray,
+        wrist_rgb: np.ndarray,
+        *,
+        items: list[str],
+        servo_state: GraspState,
+        gripper_actual: float,
+        gripper_force: float,
+        ee_height_cm: float,
+        history: list[str] | None = None,
+        default_item: str | None = None,
+    ) -> SupervisorDecision:
+        """Observe both live cameras + hardware servo state and choose SmolVLA's next step."""
+        hist_text = "\n".join(f"  - {h}" for h in (history or [])[-4:]) or "  - (episode start)"
+        prompt = (
+            "Image 1 is the overhead tabletop camera. Image 2 is the gripper wrist camera.\n"
+            f"Task: {instruction}\n"
+            f"Requested items: {items}\n"
+            f"Hardware gripper sensor: state={servo_state.value}, opening={gripper_actual:.0f}/100, force={gripper_force:.2f}\n"
+            f"End-effector height above table: {ee_height_cm:.1f} cm\n"
+            f"Recent turns:\n{hist_text}\n\n"
+            "You supervise SmolVLA, a trained visuomotor policy that controls both the robot arm and gripper.\n"
+            "Look carefully at both images and decide the next step for SmolVLA:\n"
+            "- If gripper state is OPEN or EMPTY (not holding an item): pick a requested item still outside the wooden box:\n"
+            "  APPROACH (move above it, HEIGHT_CM 8-12) -> LOWER (descend onto it when centered in Image 2, HEIGHT_CM 0-2) -> CLOSE (let SmolVLA close on it, HEIGHT_CM 0).\n"
+            "  If a previous CLOSE ended EMPTY, re-APPROACH or adjust HEIGHT_CM and ASSIST.\n"
+            "- If gripper state is HOLDING (or CLOSING with force): carry the held item into the wooden box:\n"
+            "  LIFT (HEIGHT_CM 10-12) -> TRANSFER (move over empty spot in box, HEIGHT_CM 10-14) -> PLACE (lower into box, HEIGHT_CM 2-4) -> RELEASE (open gripper, HEIGHT_CM 2-4).\n"
+            "- After releasing inside the box, use RETREAT (HEIGHT_CM 10-12) or APPROACH the next unpacked item.\n"
+            "- Output PHASE: DONE only when every requested item is sitting inside the wooden box.\n\n"
+            "Reply with EXACTLY these 5 lines and nothing else:\n"
+            "PHASE: <APPROACH | LOWER | CLOSE | LIFT | TRANSFER | PLACE | RELEASE | RETREAT | DONE>\n"
+            "ITEM: <item name from requested items, or none>\n"
+            "ASSIST: <none | light | medium | strong>\n"
+            "HEIGHT_CM: <0 to 14>\n"
+            "DURATION_S: <0.8 to 2.5>"
+        )
+        raw = self._ask([scene_rgb, wrist_rgb], prompt, max_new_tokens=64)
+        return parse_supervisor_decision(raw, items, servo_state, default_item=default_item)

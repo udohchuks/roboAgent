@@ -21,7 +21,9 @@ from robot_agent.ral import (
     SafetyKernel,
     ServoGraspGate,
     SimHAL,
+    SkillKind,
     SteerConfig,
+    SupervisorDecision,
     anchor_depth_at_point,
     anchor_depth_to_table_plane,
     apply_asymmetric_jaw_offset,
@@ -35,9 +37,11 @@ from robot_agent.ral import (
     lift_point_to_3d,
     parse_instruction_items,
     parse_molmo2_points,
+    parse_supervisor_decision,
     path_clearance_z,
     ray_plane_intersect_z,
     residual_steer,
+    step_instruction_for,
 )
 from robot_agent.sim.config import load_scene_config
 from robot_agent.sim.follower import SimFollower
@@ -224,6 +228,23 @@ def test_molmo2_er_point_parsing_all_formats_and_reasoner():
     pp, _ = reasoner.point_place("clamp", rgb)
     assert pp is not None and pp.u == pytest.approx(0.300 * 640.0)
 
+    # Verify VLM supervisor key-value parsing & SmolVLA step prompt formatting
+    dec = parse_supervisor_decision(
+        "**PHASE:** LOWER\nITEM: foam brick\nASSIST: strong\nHEIGHT_CM: 1.5\nDURATION_S: 1.2",
+        ["foam brick", "pear"],
+        GraspState.OPEN,
+    )
+    assert isinstance(dec, SupervisorDecision)
+    assert dec.phase == SkillKind.LOWER
+    assert dec.item == "foam brick"
+    assert dec.assist_alpha == pytest.approx(0.65)
+    assert dec.height_cm == pytest.approx(1.5)
+    assert dec.duration_s == pytest.approx(1.2)
+    assert "Step: Lower to the foam brick." in step_instruction_for("Pack the foam brick into the box.", dec.phase, dec.item)
+
+    dec_done = parse_supervisor_decision("PHASE: DONE\nITEM: none\nASSIST: none\nHEIGHT_CM: 0\nDURATION_S: 1.0", ["pear"], GraspState.OPEN)
+    assert dec_done.phase is None and dec_done.assist_alpha == 0.0
+
 
 def test_residual_steer_safety_kernel_fk_z_floor_servo_and_budget():
     scene_cfg, catalog, pack_cfg = load_scene_config(), load_catalog(), load_packing_config()
@@ -338,10 +359,17 @@ def test_openral_lite_runtime_full_cycle_with_trajectory_overlay():
             self.pending_chunk = self.last_chunk
             return cur
 
+    turn_counter = [0]
+
     def fake_reasoner(images, prompt):
         del images
-        if "Remaining candidate items" in prompt:
-            return "pear"
+        if "You supervise SmolVLA" in prompt:
+            turn_counter[0] += 1
+            if turn_counter[0] == 1:
+                return "PHASE: APPROACH\nITEM: pear\nASSIST: light\nHEIGHT_CM: 10\nDURATION_S: 0.6"
+            if turn_counter[0] == 2:
+                return "PHASE: CLOSE\nITEM: pear\nASSIST: none\nHEIGHT_CM: 0\nDURATION_S: 0.6"
+            return "PHASE: DONE\nITEM: none\nASSIST: none\nHEIGHT_CM: 0\nDURATION_S: 0.5"
         return '<points coords="1 1 500 500">pear</points>'
 
     step_ticks: list[float] = []
@@ -350,12 +378,12 @@ def test_openral_lite_runtime_full_cycle_with_trajectory_overlay():
     rt = OpenRALLiteRuntime(hal, DummyVLA(), reasoner, depth, record_frames=True)
     res = rt.run_episode(
         "Pack the pear into the box.",
-        max_attempts_per_item=1,
+        max_turns=5,
         on_step=step_ticks.append,
         status_fn=lambda t_now: f"t={t_now:.1f}",
     )
     assert res.grasp_attempts == 1
-    assert len(step_ticks) > 50
+    assert len(step_ticks) >= 24
     assert len(res.frames) == len(step_ticks)
     assert res.frames[0].shape == (480, 1280, 3)
 

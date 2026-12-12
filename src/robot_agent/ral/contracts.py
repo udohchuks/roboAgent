@@ -113,12 +113,25 @@ class SkillGoal:
     target_xyz: np.ndarray | None = None
     yaw_rad: float | None = None
     min_z_floor: float | None = None
+    assist_alpha: float | None = None
     grip_cmd: float | None = None
     grip_schedule: tuple[float, ...] | None = None
     max_steps: int = 60
     smooth_carry: bool = False
     check_transit: bool = False
     stop_on_settle: bool = False
+
+
+@dataclass(frozen=True)
+class SupervisorDecision:
+    """Dynamic per-cycle command emitted by the on-board VLM supervisor."""
+
+    phase: SkillKind | None  # None indicates task DONE
+    item: str | None
+    assist_alpha: float      # VLM-chosen assist ceiling (0.0 = pure SmolVLA .. 0.65 = strong)
+    height_cm: float         # VLM-chosen target height offset above surface (cm)
+    duration_s: float        # VLM-chosen execution window before next visual check (s)
+    raw: str = ""
 
 
 @dataclass(frozen=True)

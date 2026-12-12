@@ -112,6 +112,7 @@ def residual_steer(
     yaw_rad: float | None = None,
     allow_flip: bool = True,
     min_z_floor: float | None = None,
+    alpha_ceiling: float | None = None,
     cached_ik_lr: dict[str, float] | None = None,
     steer_cfg: SteerConfig | None = None,
     safety_cfg: SafetyConfig | None = None,
@@ -120,7 +121,7 @@ def residual_steer(
     scfg = SteerConfig() if steer_cfg is None else steer_cfg
     kcfg = SafetyConfig() if safety_cfg is None else safety_cfg
     proposed = dict(vla_action)
-    if not scfg.enabled or target_xyz is None:
+    if not scfg.enabled or target_xyz is None or (alpha_ceiling is not None and alpha_ceiling <= 0.0):
         return proposed, 0.0, cached_ik_lr
 
     goal = np.asarray(target_xyz, dtype=np.float64)
@@ -132,6 +133,9 @@ def residual_steer(
     z_err = abs(float(ee_xyz[2]) - float(goal[2])) if len(goal) >= 3 else 0.0
     floor_err = max(0.0, min_safe_z - float(ee_xyz[2]))
     alpha = compute_steering_alpha(max(xy_err, z_err, floor_err), scfg)
+    if alpha_ceiling is not None:
+        # Scale by VLM-chosen assist level while keeping deadband fade-to-zero intact
+        alpha = min(float(alpha_ceiling), alpha * (float(alpha_ceiling) / max(1e-6, scfg.near_alpha)))
     if alpha <= 0.0:
         return proposed, 0.0, cached_ik_lr
 

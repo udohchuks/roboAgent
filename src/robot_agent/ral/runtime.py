@@ -1,7 +1,16 @@
-"""OpenRAL-Lite dual-system runtime: Molmo2-ER + DA3METRIC-LARGE + SmolVLA + SafetyKernel.
+"""OpenRAL-Lite VLM-supervised dual-system runtime.
 
-Includes live debug trajectory rendering via ``ActionChunkProjector`` so every frame
-shows SmolVLA's predicted future trajectory alongside Molmo2-ER's pointed target.
+Architecture:
+- **SmolVLA (System 1)** controls all 6 DOF (5 arm joints + gripper) directly.
+- **Molmo2-ER (System 2)** acts as the on-board visual supervisor: observes both
+  live cameras (scene + wrist) and hardware servo feedback to dynamically choose
+  SmolVLA's next step instruction, target item, assist strength, target height,
+  execution window, and 2D spatial target points (zero hardcoded phase script).
+- **DA3METRIC-LARGE** grounds Molmo2-ER's 2D points to metric 3D world geometry
+  (tabletop-anchored on scene, object-height ray-plane anchored on wrist) and
+  measures real obstacle clearance heights along carry corridors.
+- **Harness (SafetyKernel + ServoGraspGate)** verifies hardware grasp state and
+  assists via gentle VLM-weighted residual IK steering + physical safety limits.
 """
 
 from __future__ import annotations
@@ -29,14 +38,17 @@ from robot_agent.ral.depth import (
     depth_to_world_xyz,
     ray_plane_intersect_z,
 )
-from robot_agent.ral.reasoner import Molmo2ERReasoner, parse_instruction_items
+from robot_agent.ral.reasoner import (
+    Molmo2ERReasoner,
+    parse_instruction_items,
+    step_instruction_for,
+)
 from robot_agent.ral.safety import (
     ExecutionBudget,
     SafetyConfig,
     SafetyKernel,
     ServoGraspGate,
     SteerConfig,
-    close_ramp_schedule,
     residual_steer,
 )
 from robot_agent.ral.world_state import (
@@ -121,7 +133,6 @@ def draw_debug_frame(
     s = cv2.cvtColor(scene_rgb, cv2.COLOR_RGB2BGR)
     w = cv2.cvtColor(wrist_rgb, cv2.COLOR_RGB2BGR)
 
-    # Draw SmolVLA's predicted future action-chunk trajectory on overhead scene view
     if traj_pixels is not None and len(traj_pixels) >= 2:
         pts = np.round(traj_pixels).astype(np.int32).reshape(-1, 1, 2)
         cv2.polylines(s, [pts], isClosed=False, color=(255, 220, 0), thickness=2, lineType=cv2.LINE_AA)
@@ -172,7 +183,7 @@ class EpisodeResult:
 
 
 class OpenRALLiteRuntime:
-    """Clean dual-system runtime uniting Molmo2-ER, DA3METRIC-LARGE, SmolVLA, and SafetyKernel."""
+    """Reactive VLM-supervised runtime: SmolVLA controls, Molmo2-ER + DA3 + SafetyKernel verify & assist."""
 
     def __init__(
         self,
@@ -210,7 +221,7 @@ class OpenRALLiteRuntime:
             self._obs_cache.clear()
             self._obs_cache.update(obs)
 
-    def _execute_skill(
+    def _execute_window(
         self,
         goal: SkillGoal,
         *,
@@ -223,19 +234,18 @@ class OpenRALLiteRuntime:
         hud_prefix: str,
         on_step: Any = None,
         status_fn: Any = None,
-    ) -> tuple[bool, GraspState, dict[str, Any], float]:
-        """Run one bounded System 1 skill phase through residual IK and SafetyKernel."""
+    ) -> tuple[str, GraspState, dict[str, Any], float]:
+        """Run SmolVLA directly (arm + gripper) for one VLM-chosen window with verification & assist."""
         self.vla.set_instruction(goal.instruction)
-        self.vla.reset()
-        total_steps = len(goal.grip_schedule) if goal.grip_schedule is not None else goal.max_steps
-        budget = ExecutionBudget(total_steps)
+        budget = ExecutionBudget(max(1, int(goal.max_steps)))
         cached_ik: dict[str, float] | None = None
-        state = self.servo.state
+        state_start = self.servo.state
+        state = state_start
         lock_yaw = goal.yaw_rad is not None
+        stop_reason = "window_end"
 
-        for step_i in range(total_steps):
+        for step_i in range(budget.max_steps):
             self._sync_obs_cache(obs)
-            grip_cmd = goal.grip_schedule[step_i] if goal.grip_schedule is not None else goal.grip_cmd
             vla_act = self.vla.get_action(t)
             cur_lr = self.hal.joint_observation()
             if step_i % 4 == 0:
@@ -255,16 +265,18 @@ class OpenRALLiteRuntime:
                 yaw_rad=goal.yaw_rad,
                 allow_flip=not lock_yaw,
                 min_z_floor=goal.min_z_floor,
+                alpha_ceiling=goal.assist_alpha,
                 cached_ik_lr=cached_ik,
                 steer_cfg=self.steer_cfg,
                 safety_cfg=self.safety_cfg,
             )
+            # SmolVLA drives the gripper directly (grip_cmd=None); SafetyKernel enforces hardware safety only.
             verdict = self.kernel.filter(
                 proposed,
                 cur_lr,
                 alpha=alpha,
-                smooth_carry=goal.smooth_carry,
-                grip_cmd=grip_cmd,
+                smooth_carry=(state == GraspState.HOLDING) or goal.smooth_carry,
+                grip_cmd=None,
                 model=self.hal.model,
                 data_scratch=self._data_scratch,
                 site_id=self.hal.site_id,
@@ -272,14 +284,14 @@ class OpenRALLiteRuntime:
                 table_z=self.hal.table_z,
                 min_z_floor=goal.min_z_floor,
             )
-            if verdict.alpha > 0.0:
-                alpha_samples.append(verdict.alpha)
+            alpha_samples.append(verdict.alpha)
 
             self.hal.send_action(verdict.action)
             self.hal.step()
             obs = self.hal.get_observation()
             t += self.dt
             sig = self.hal.gripper_signals()
+            prev_state = state
             state = self.servo.update(sig["cmd"], sig["actual"], sig["force"])
 
             if on_step is not None:
@@ -298,8 +310,8 @@ class OpenRALLiteRuntime:
                 cur_px = pc.current_pixel if pc is not None else None
                 extra = status_fn(t) if status_fn is not None else ""
                 hud = [
-                    f"OPENRAL-LITE | t={t:.1f}s | {extra}",
-                    f"{hud_prefix} | skill={goal.kind.value} | alpha={verdict.alpha:.2f} | servo={state.value}",
+                    f"OPENRAL-LITE VLM-SUP | t={t:.1f}s | {extra}",
+                    f"{hud_prefix} | alpha={verdict.alpha:.2f} | servo={state.value} (g={sig['actual']:.0f})",
                 ]
                 frames.append(
                     draw_debug_frame(
@@ -313,398 +325,327 @@ class OpenRALLiteRuntime:
                     )
                 )
 
-            if goal.check_transit and state == GraspState.EMPTY:
-                return False, state, obs, t
+            # Hardware verification wakeup: interrupt immediately on grasp/drop/release transitions
+            if prev_state != GraspState.HOLDING and state == GraspState.HOLDING:
+                stop_reason = "grasp_verified"
+                break
+            if prev_state == GraspState.HOLDING and state == GraspState.EMPTY:
+                stop_reason = "dropped_item"
+                break
+            if state_start == GraspState.HOLDING and state == GraspState.OPEN:
+                stop_reason = "released_item"
+                break
 
+            arrive_tol = 0.025 if goal.kind in (SkillKind.APPROACH, SkillKind.TRANSFER) else None
             miss = budget.tick(
                 self.hal.ee_xyz(),
-                target_xyz=goal.target_xyz if (goal.stop_on_settle or goal.kind in (SkillKind.APPROACH, SkillKind.TRANSFER)) else None,
-                arrive_3d_tol_m=0.025 if goal.kind in (SkillKind.APPROACH, SkillKind.TRANSFER) else None,
+                target_xyz=goal.target_xyz if (goal.stop_on_settle or arrive_tol is not None) else None,
+                arrive_3d_tol_m=arrive_tol,
             )
             if miss is not None:
                 if miss.kind == "arrived":
+                    stop_reason = "arrived"
                     break
                 if miss.kind == "settled" and goal.stop_on_settle:
+                    stop_reason = "settled"
                     break
                 if miss.kind == "deadline_exceeded":
+                    stop_reason = "window_end"
                     break
 
-        return True, state, obs, t
+        return stop_reason, state, obs, t
 
     def run_episode(
         self,
         instruction: str,
         *,
-        max_attempts_per_item: int = 3,
+        max_turns: int = 45,
+        max_sim_time_s: float = 95.0,
         on_step: Any = None,
         status_fn: Any = None,
     ) -> EpisodeResult:
-        """Execute a complete multi-object episode with zero privileged state."""
+        """Execute a complete multi-object episode supervised dynamically by Molmo2-ER."""
         world = WorldState(table_z=self.hal.table_z)
-        remaining = parse_instruction_items(instruction)
+        items = parse_instruction_items(instruction)
         obs = self.hal.get_observation()
         self._sync_obs_cache(obs)
         t = 0.0
         alpha_samples: list[float] = []
         trace: list[dict[str, Any]] = []
         frames: list[np.ndarray] = []
+        history: list[str] = []
         grasp_attempts = grasp_passes = transit_aborts = 0
 
         self.servo.reset()
-        max_turns = max(1, len(remaining) + 2)
-        for _ in range(max_turns):
-            if not remaining:
+        self.vla.reset()
+
+        active_item: str | None = items[0] if items else None
+        cached_item_name: str | None = None
+        cached_item_pt: Point3D | None = None
+        cached_yaw: float | None = None
+        cached_width_m: float = 0.040
+        scene_pt: Point2D | None = None
+        wrist_pt: Point2D | None = None
+        z_clear: float | None = None
+        last_phase: SkillKind | None = None
+
+        for turn in range(1, max(1, int(max_turns)) + 1):
+            if t >= float(max_sim_time_s):
                 break
-            item, plan_raw = self.reasoner.plan_next(instruction, obs["scene"], remaining, world.packed_items)
-            trace.append({"t": round(t, 1), "event": "plan", "item": item, "raw": plan_raw})
-            if item is None:
-                break
-            remaining.remove(item)
 
-            picked = False
-            scene_pt: Point2D | None = None
-            wrist_pt: Point2D | None = None
-            for attempt in range(1, max_attempts_per_item + 1):
-                # 1. Coarse overhead pointing + tabletop-anchored DA3METRIC-LARGE 3D lift
-                world.update_scene(
-                    self.depth.predict_world_xyz(
-                        obs["scene"], self.hal.camera_model("scene"), table_z=world.table_z
-                    )
-                )
-                scene_pt, raw_s = self.reasoner.point_grasp(item, obs["scene"], camera="scene", attempt=attempt)
-                pt3d = (
-                    lift_point_to_3d(world.xyz_scene, scene_pt, table_z=world.table_z)
-                    if scene_pt is not None and world.xyz_scene is not None
-                    else None
-                )
-                world.active_target = pt3d
-                trace.append(
-                    {
-                        "t": round(t, 1),
-                        "event": "point_scene",
-                        "item": item,
-                        "attempt": attempt,
-                        "uv": None if scene_pt is None else [round(scene_pt.u, 1), round(scene_pt.v, 1)],
-                        "xyz": None if pt3d is None else [round(float(v), 4) for v in pt3d.grasp_xyz],
-                        "raw": raw_s,
-                    }
-                )
-                if pt3d is None or float(pt3d.xyz[0]) < 0.03 or float(np.linalg.norm(pt3d.xyz[:2])) > 0.45:
-                    continue
+            sig = self.hal.gripper_signals()
+            ee = self.hal.ee_xyz()
+            state = self.servo.state
+            ee_h_cm = max(0.0, (float(ee[2]) - world.table_z) * 100.0)
 
-                # Estimate narrow-axis orientation and width directly from tabletop-anchored scene 3D
-                base_yaw = math.atan2(float(pt3d.grasp_xyz[1]), float(pt3d.grasp_xyz[0]))
-                grasp_yaw, est_width_m = (
-                    estimate_local_grasp_pose(
-                        world.xyz_scene,
-                        scene_pt,
-                        table_z=world.table_z,
-                        fallback_yaw=base_yaw,
-                        radius_px=45,
-                    )
-                    if scene_pt is not None and world.xyz_scene is not None
-                    else (base_yaw, 0.040)
-                )
-
-                approach_z = max(world.table_z + 0.12, float(pt3d.xyz[2]) + 0.10)
-                approach_xyz = np.array([pt3d.grasp_xyz[0], pt3d.grasp_xyz[1], approach_z], dtype=np.float64)
-                _, _, obs, t = self._execute_skill(
-                    SkillGoal(
-                        kind=SkillKind.APPROACH,
-                        instruction=f"Task: {instruction} Step: Move above the {item}.",
-                        target_xyz=approach_xyz,
-                        yaw_rad=grasp_yaw,
-                        min_z_floor=world.table_z + 0.09,
-                        grip_cmd=80.0,
-                        max_steps=95,
-                    ),
-                    obs=obs,
-                    t=t,
-                    alpha_samples=alpha_samples,
-                    frames=frames,
-                    scene_pt=scene_pt,
-                    wrist_pt=None,
-                    hud_prefix=f"PICK {item} (try {attempt})",
-                    on_step=on_step,
-                    status_fn=status_fn,
-                )
-
-                # 2. Close-up wrist pointing + object-height ray-plane refinement & local 3D PCA
-                grasp_pt = pt3d
-                wrist_pt = None
-                raw_w = "SKIPPED_NOT_OVER_TARGET"
-                ee_xy_err = float(np.linalg.norm(self.hal.ee_xyz()[:2] - pt3d.xyz[:2]))
-                if ee_xy_err <= 0.07:
-                    cam_w = self.hal.camera_model("wrist")
-                    wrist_pt, raw_w = self.reasoner.point_grasp(item, obs["wrist"], camera="wrist", attempt=attempt)
-                    if wrist_pt is not None:
-                        hit = ray_plane_intersect_z(wrist_pt.u, wrist_pt.v, cam_w, float(pt3d.xyz[2]))
-                        if hit is not None:
-                            w_surf, _ = hit
-                            if float(np.linalg.norm(w_surf[:2] - pt3d.xyz[:2])) <= 0.06:
-                                surf_z = float(pt3d.xyz[2])
-                                g_z = float(world.table_z) + 0.5 * max(0.0, surf_z - float(world.table_z))
-                                grasp_pt = Point3D(
-                                    xyz=np.array([w_surf[0], w_surf[1], surf_z], dtype=np.float64),
-                                    grasp_xyz=np.array([w_surf[0], w_surf[1], g_z], dtype=np.float64),
-                                    table_z=world.table_z,
-                                    camera="wrist",
-                                    label=item,
-                                )
-                                dm_w_raw = self.depth.predict_metric(obs["wrist"], cam_w)
-                                dm_w_cal, _ = anchor_depth_at_point(
-                                    dm_w_raw, cam_w, wrist_pt.u, wrist_pt.v, surf_z
-                                )
-                                world.update_wrist(depth_to_world_xyz(dm_w_cal, cam_w))
-                                grasp_yaw, est_width_m = estimate_local_grasp_pose(
-                                    world.xyz_wrist,
-                                    wrist_pt,
-                                    table_z=world.table_z,
-                                    fallback_yaw=grasp_yaw,
-                                    radius_px=120,
-                                    default_width_m=est_width_m,
-                                )
-
-                # Account for SO-101 physical asymmetric fixed-jaw geometry on descent
-                jaw_xy = apply_asymmetric_jaw_offset(grasp_pt.grasp_xyz[:2], grasp_yaw, est_width_m)
-                lower_xyz = np.array([jaw_xy[0], jaw_xy[1], grasp_pt.grasp_xyz[2]], dtype=np.float64)
-                trace.append(
-                    {
-                        "t": round(t, 1),
-                        "event": "point_wrist",
-                        "item": item,
-                        "attempt": attempt,
-                        "uv": None if wrist_pt is None else [round(wrist_pt.u, 1), round(wrist_pt.v, 1)],
-                        "xyz": [round(float(v), 4) for v in lower_xyz],
-                        "yaw_deg": round(math.degrees(grasp_yaw), 1),
-                        "width_cm": round(est_width_m * 100.0, 2),
-                        "raw": raw_w,
-                    }
-                )
-
-                # 3. Lower -> Smooth Close (with closed dwell) -> Lift
-                _, _, obs, t = self._execute_skill(
-                    SkillGoal(
-                        kind=SkillKind.LOWER,
-                        instruction=f"Task: {instruction} Step: Lower to the {item}.",
-                        target_xyz=lower_xyz,
-                        yaw_rad=grasp_yaw,
-                        grip_cmd=75.0,
-                        max_steps=60,
-                        stop_on_settle=True,
-                    ),
-                    obs=obs,
-                    t=t,
-                    alpha_samples=alpha_samples,
-                    frames=frames,
-                    scene_pt=scene_pt,
-                    wrist_pt=wrist_pt,
-                    hud_prefix=f"LOWER {item} (try {attempt})",
-                    on_step=on_step,
-                    status_fn=status_fn,
-                )
-                _, _, obs, t = self._execute_skill(
-                    SkillGoal(
-                        kind=SkillKind.CLOSE,
-                        instruction=f"Task: {instruction} Step: Close the gripper.",
-                        target_xyz=lower_xyz,
-                        yaw_rad=grasp_yaw,
-                        grip_schedule=close_ramp_schedule(75.0, ramp_steps=16, hold_steps=14),
-                        smooth_carry=True,
-                    ),
-                    obs=obs,
-                    t=t,
-                    alpha_samples=alpha_samples,
-                    frames=frames,
-                    scene_pt=scene_pt,
-                    wrist_pt=wrist_pt,
-                    hud_prefix=f"CLOSE {item}",
-                    on_step=on_step,
-                    status_fn=status_fn,
-                )
-                lift_z = max(world.table_z + 0.09, float(grasp_pt.xyz[2]) + 0.09)
-                lift_xyz = np.array([lower_xyz[0], lower_xyz[1], lift_z], dtype=np.float64)
-                _, st, obs, t = self._execute_skill(
-                    SkillGoal(
-                        kind=SkillKind.LIFT,
-                        instruction=f"Task: {instruction} Step: Lift.",
-                        target_xyz=lift_xyz,
-                        yaw_rad=grasp_yaw,
-                        grip_cmd=0.0,
-                        max_steps=45,
-                        smooth_carry=True,
-                    ),
-                    obs=obs,
-                    t=t,
-                    alpha_samples=alpha_samples,
-                    frames=frames,
-                    scene_pt=scene_pt,
-                    wrist_pt=wrist_pt,
-                    hud_prefix=f"LIFT {item}",
-                    on_step=on_step,
-                    status_fn=status_fn,
-                )
-                grasp_attempts += 1
-                trace.append({"t": round(t, 1), "event": "grasp_check", "item": item, "attempt": attempt, "servo": st.value})
-                if st == GraspState.HOLDING:
-                    grasp_passes += 1
-                    picked = True
-                    break
-
-                # Lift and retract slightly while opening so the gripper clears the view before retry
-                cur_ee = self.hal.ee_xyz()
-                retract_xyz = np.array(
-                    [max(0.10, float(cur_ee[0]) - 0.04), float(cur_ee[1]), max(world.table_z + 0.14, float(cur_ee[2]) + 0.05)],
-                    dtype=np.float64,
-                )
-                _, _, obs, t = self._execute_skill(
-                    SkillGoal(
-                        kind=SkillKind.RELEASE,
-                        instruction=f"Task: {instruction} Step: Open the gripper.",
-                        target_xyz=retract_xyz,
-                        min_z_floor=world.table_z + 0.09,
-                        grip_cmd=80.0,
-                        max_steps=24,
-                    ),
-                    obs=obs,
-                    t=t,
-                    alpha_samples=alpha_samples,
-                    frames=frames,
-                    scene_pt=scene_pt,
-                    wrist_pt=wrist_pt,
-                    hud_prefix=f"RETRY_OPEN {item}",
-                    on_step=on_step,
-                    status_fn=status_fn,
-                )
-
-            if not picked:
-                continue
-
-            # 4. Free-space box placement via Molmo2-ER + observed DA3 path clearance Z
-            world.update_scene(
-                self.depth.predict_world_xyz(
-                    obs["scene"], self.hal.camera_model("scene"), table_z=world.table_z
-                )
+            decision = self.reasoner.supervise(
+                instruction,
+                obs["scene"],
+                obs["wrist"],
+                items=items,
+                servo_state=state,
+                gripper_actual=sig["actual"],
+                gripper_force=sig["force"],
+                ee_height_cm=ee_h_cm,
+                history=history,
+                default_item=active_item,
             )
-            place_pt2d, raw_p = self.reasoner.point_place(item, obs["scene"])
-            drop_pt = (
-                lift_point_to_3d(world.xyz_scene, place_pt2d, table_z=world.table_z)
-                if place_pt2d is not None and world.xyz_scene is not None
-                else world.last_drop_target
-            )
-            if drop_pt is not None:
-                world.last_drop_target = drop_pt
             trace.append(
                 {
                     "t": round(t, 1),
-                    "event": "point_place",
-                    "item": item,
-                    "uv": None if place_pt2d is None else [round(place_pt2d.u, 1), round(place_pt2d.v, 1)],
-                    "xyz": None if drop_pt is None else [round(float(v), 4) for v in drop_pt.xyz],
-                    "raw": raw_p,
+                    "turn": turn,
+                    "event": "supervise",
+                    "phase": None if decision.phase is None else decision.phase.value,
+                    "item": decision.item,
+                    "assist_alpha": decision.assist_alpha,
+                    "height_cm": decision.height_cm,
+                    "duration_s": decision.duration_s,
+                    "servo": state.value,
+                    "raw": decision.raw,
                 }
             )
-            if drop_pt is None or world.xyz_scene is None:
-                # Safely release above table instead of carrying held item into next APPROACH
-                _, _, obs, t = self._execute_skill(
-                    SkillGoal(
-                        kind=SkillKind.RELEASE,
-                        instruction=f"Task: {instruction} Step: Open the gripper.",
-                        target_xyz=self.hal.ee_xyz(),
-                        grip_cmd=80.0,
-                        max_steps=18,
-                    ),
-                    obs=obs,
-                    t=t,
-                    alpha_samples=alpha_samples,
-                    frames=frames,
-                    scene_pt=None,
-                    wrist_pt=None,
-                    hud_prefix=f"NO_PLACE_DROP {item}",
-                    on_step=on_step,
-                    status_fn=status_fn,
-                )
-                remaining.append(item)
-                continue
+            if decision.phase is None:
+                break
 
-            z_clear = path_clearance_z(world.xyz_scene, self.hal.ee_xyz()[:2], drop_pt.xyz[:2], table_z=world.table_z)
-            transit_xyz = np.array([drop_pt.xyz[0], drop_pt.xyz[1], z_clear], dtype=np.float64)
-            # Decouple release height from corridor z_clear so items drop close to the interior floor
-            release_z = float(np.clip(drop_pt.xyz[2] + 0.03, world.table_z + 0.025, z_clear))
-            release_floor = max(world.table_z + 0.015, float(drop_pt.xyz[2]) + 0.015)
-            release_xyz = np.array([drop_pt.xyz[0], drop_pt.xyz[1], release_z], dtype=np.float64)
+            phase = decision.phase
+            if decision.item:
+                active_item = decision.item
 
-            ok, _, obs, t = self._execute_skill(
+            # Reset VLA chunk queue when VLM changes phase so SmolVLA reacts immediately
+            if phase != last_phase:
+                self.vla.reset()
+                last_phase = phase
+
+            target_xyz: np.ndarray | None = None
+            yaw_rad: float | None = None
+            min_z_floor: float | None = None
+            wrist_pt = None
+
+            # Ground Molmo2-ER's spatial target via DA3METRIC-LARGE when VLM requests assistance
+            if decision.assist_alpha > 0.0:
+                if phase in (SkillKind.APPROACH, SkillKind.LOWER, SkillKind.CLOSE) and active_item:
+                    need_scene = (
+                        phase == SkillKind.APPROACH
+                        or cached_item_pt is None
+                        or cached_item_name != active_item
+                    )
+                    if need_scene:
+                        world.update_scene(
+                            self.depth.predict_world_xyz(
+                                obs["scene"], self.hal.camera_model("scene"), table_z=world.table_z
+                            )
+                        )
+                        sp, raw_s = self.reasoner.point_grasp(active_item, obs["scene"], camera="scene")
+                        lifted = (
+                            lift_point_to_3d(world.xyz_scene, sp, table_z=world.table_z)
+                            if sp is not None and world.xyz_scene is not None
+                            else None
+                        )
+                        if (
+                            lifted is not None
+                            and float(lifted.xyz[0]) >= 0.03
+                            and float(np.linalg.norm(lifted.xyz[:2])) <= 0.45
+                        ):
+                            scene_pt = sp
+                            cached_item_pt = lifted
+                            cached_item_name = active_item
+                            world.active_target = lifted
+                            base_yaw = math.atan2(float(lifted.grasp_xyz[1]), float(lifted.grasp_xyz[0]))
+                            cached_yaw, cached_width_m = estimate_local_grasp_pose(
+                                world.xyz_scene,
+                                sp,
+                                table_z=world.table_z,
+                                fallback_yaw=base_yaw,
+                                radius_px=45,
+                            )
+                            trace.append(
+                                {
+                                    "t": round(t, 1),
+                                    "event": "point_scene",
+                                    "item": active_item,
+                                    "uv": [round(sp.u, 1), round(sp.v, 1)],
+                                    "xyz": [round(float(v), 4) for v in lifted.grasp_xyz],
+                                    "yaw_deg": round(math.degrees(cached_yaw), 1),
+                                    "width_cm": round(cached_width_m * 100.0, 2),
+                                    "raw": raw_s,
+                                }
+                            )
+
+                    # Close-up wrist ray-plane refinement when lowering near the target
+                    if (
+                        phase == SkillKind.LOWER
+                        and cached_item_pt is not None
+                        and float(np.linalg.norm(ee[:2] - cached_item_pt.xyz[:2])) <= 0.08
+                    ):
+                        cam_w = self.hal.camera_model("wrist")
+                        wp, raw_w = self.reasoner.point_grasp(active_item, obs["wrist"], camera="wrist")
+                        if wp is not None:
+                            hit = ray_plane_intersect_z(wp.u, wp.v, cam_w, float(cached_item_pt.xyz[2]))
+                            if hit is not None:
+                                w_surf, _ = hit
+                                if float(np.linalg.norm(w_surf[:2] - cached_item_pt.xyz[:2])) <= 0.06:
+                                    wrist_pt = wp
+                                    surf_z = float(cached_item_pt.xyz[2])
+                                    g_z = world.table_z + 0.5 * max(0.0, surf_z - world.table_z)
+                                    cached_item_pt = Point3D(
+                                        xyz=np.array([w_surf[0], w_surf[1], surf_z], dtype=np.float64),
+                                        grasp_xyz=np.array([w_surf[0], w_surf[1], g_z], dtype=np.float64),
+                                        table_z=world.table_z,
+                                        camera="wrist",
+                                        label=active_item,
+                                    )
+                                    dm_w_raw = self.depth.predict_metric(obs["wrist"], cam_w)
+                                    dm_w_cal, _ = anchor_depth_at_point(dm_w_raw, cam_w, wp.u, wp.v, surf_z)
+                                    world.update_wrist(depth_to_world_xyz(dm_w_cal, cam_w))
+                                    fb_yaw = (
+                                        cached_yaw
+                                        if cached_yaw is not None
+                                        else math.atan2(float(w_surf[1]), float(w_surf[0]))
+                                    )
+                                    cached_yaw, cached_width_m = estimate_local_grasp_pose(
+                                        world.xyz_wrist,
+                                        wp,
+                                        table_z=world.table_z,
+                                        fallback_yaw=fb_yaw,
+                                        radius_px=120,
+                                        default_width_m=cached_width_m,
+                                    )
+                                    trace.append(
+                                        {
+                                            "t": round(t, 1),
+                                            "event": "point_wrist",
+                                            "item": active_item,
+                                            "uv": [round(wp.u, 1), round(wp.v, 1)],
+                                            "xyz": [round(float(v), 4) for v in cached_item_pt.grasp_xyz],
+                                            "yaw_deg": round(math.degrees(cached_yaw), 1),
+                                            "width_cm": round(cached_width_m * 100.0, 2),
+                                            "raw": raw_w,
+                                        }
+                                    )
+
+                    if cached_item_pt is not None:
+                        yaw_rad = cached_yaw
+                        base_xy = cached_item_pt.grasp_xyz[:2]
+                        if decision.height_cm <= 3.0 and yaw_rad is not None:
+                            base_xy = apply_asymmetric_jaw_offset(base_xy, yaw_rad, cached_width_m)
+                        tgt_z = float(cached_item_pt.grasp_xyz[2]) + (decision.height_cm / 100.0)
+                        target_xyz = np.array([base_xy[0], base_xy[1], tgt_z], dtype=np.float64)
+
+                elif phase in (SkillKind.TRANSFER, SkillKind.LOWER_PLACE):
+                    if phase == SkillKind.TRANSFER or world.last_drop_target is None:
+                        world.update_scene(
+                            self.depth.predict_world_xyz(
+                                obs["scene"], self.hal.camera_model("scene"), table_z=world.table_z
+                            )
+                        )
+                        pp, raw_p = self.reasoner.point_place(active_item or "object", obs["scene"])
+                        drop_pt = (
+                            lift_point_to_3d(world.xyz_scene, pp, table_z=world.table_z)
+                            if pp is not None and world.xyz_scene is not None
+                            else world.last_drop_target
+                        )
+                        if drop_pt is not None:
+                            scene_pt = pp or scene_pt
+                            world.last_drop_target = drop_pt
+                            z_clear = path_clearance_z(
+                                world.xyz_scene, ee[:2], drop_pt.xyz[:2], table_z=world.table_z
+                            )
+                            trace.append(
+                                {
+                                    "t": round(t, 1),
+                                    "event": "point_place",
+                                    "item": active_item,
+                                    "uv": None if pp is None else [round(pp.u, 1), round(pp.v, 1)],
+                                    "xyz": [round(float(v), 4) for v in drop_pt.xyz],
+                                    "z_clear_cm": round((z_clear - world.table_z) * 100.0, 1),
+                                    "raw": raw_p,
+                                }
+                            )
+                    if world.last_drop_target is not None:
+                        dp = world.last_drop_target
+                        tgt_z = float(dp.xyz[2]) + (decision.height_cm / 100.0)
+                        if phase == SkillKind.TRANSFER and z_clear is not None:
+                            tgt_z = max(tgt_z, z_clear)
+                            min_z_floor = z_clear
+                        target_xyz = np.array([dp.xyz[0], dp.xyz[1], tgt_z], dtype=np.float64)
+
+                elif phase in (SkillKind.LIFT, SkillKind.RELEASE, SkillKind.RETREAT):
+                    xy = (
+                        world.last_drop_target.xyz[:2]
+                        if phase == SkillKind.RELEASE and world.last_drop_target is not None
+                        else ee[:2]
+                    )
+                    tgt_z = world.table_z + (decision.height_cm / 100.0)
+                    if phase in (SkillKind.LIFT, SkillKind.RETREAT):
+                        tgt_z = max(float(ee[2]), tgt_z)
+                    target_xyz = np.array([xy[0], xy[1], tgt_z], dtype=np.float64)
+
+            step_prompt = step_instruction_for(instruction, phase, active_item)
+            n_steps = max(12, round(decision.duration_s / self.dt))
+            stop_reason, state_after, obs, t = self._execute_window(
                 SkillGoal(
-                    kind=SkillKind.TRANSFER,
-                    instruction=f"Task: {instruction} Step: Move over the box.",
-                    target_xyz=transit_xyz,
-                    min_z_floor=z_clear,
-                    grip_cmd=0.0,
-                    max_steps=85,
-                    smooth_carry=True,
-                    check_transit=True,
+                    kind=phase,
+                    instruction=step_prompt,
+                    target_xyz=target_xyz,
+                    yaw_rad=yaw_rad,
+                    min_z_floor=min_z_floor,
+                    assist_alpha=decision.assist_alpha,
+                    max_steps=n_steps,
+                    smooth_carry=(state == GraspState.HOLDING or phase in (SkillKind.CLOSE, SkillKind.LIFT, SkillKind.TRANSFER)),
+                    stop_on_settle=(phase == SkillKind.LOWER),
                 ),
                 obs=obs,
                 t=t,
                 alpha_samples=alpha_samples,
                 frames=frames,
-                scene_pt=place_pt2d,
-                wrist_pt=None,
-                hud_prefix=f"TRANSFER {item}",
+                scene_pt=scene_pt,
+                wrist_pt=wrist_pt,
+                hud_prefix=f"T{turn} {phase.value.upper()} {active_item or ''} h={decision.height_cm:.0f}cm",
                 on_step=on_step,
                 status_fn=status_fn,
             )
-            if not ok:
-                transit_aborts += 1
-                trace.append({"t": round(t, 1), "event": "transit_abort", "item": item})
-                _, _, obs, t = self._execute_skill(
-                    SkillGoal(
-                        kind=SkillKind.RELEASE,
-                        instruction=f"Task: {instruction} Step: Open the gripper.",
-                        target_xyz=self.hal.ee_xyz(),
-                        grip_cmd=80.0,
-                        max_steps=18,
-                    ),
-                    obs=obs,
-                    t=t,
-                    alpha_samples=alpha_samples,
-                    frames=frames,
-                    scene_pt=place_pt2d,
-                    wrist_pt=None,
-                    hud_prefix="TRANSIT_ABORT",
-                    on_step=on_step,
-                    status_fn=status_fn,
-                )
-                remaining.append(item)
-                continue
 
-            for kind, step_txt, tgt, z_fl, gcmd, nsteps in (
-                (SkillKind.LOWER_PLACE, "Lower into the box.", release_xyz, release_floor, 0.0, 35),
-                (SkillKind.RELEASE, "Open the gripper.", release_xyz, release_floor, 80.0, 22),
-                (SkillKind.RETREAT, "Back off.", transit_xyz, z_clear, 80.0, 32),
-            ):
-                _, _, obs, t = self._execute_skill(
-                    SkillGoal(
-                        kind=kind,
-                        instruction=f"Task: {instruction} Step: {step_txt}",
-                        target_xyz=tgt,
-                        min_z_floor=z_fl,
-                        grip_cmd=gcmd,
-                        max_steps=nsteps,
-                        smooth_carry=(kind != SkillKind.RETREAT),
-                    ),
-                    obs=obs,
-                    t=t,
-                    alpha_samples=alpha_samples,
-                    frames=frames,
-                    scene_pt=place_pt2d,
-                    wrist_pt=None,
-                    hud_prefix=f"{kind.value.upper()} {item}",
-                    on_step=on_step,
-                    status_fn=status_fn,
-                )
-            world.mark_packed(item)
+            # Hardware telemetry accounting from verified servo transitions
+            if phase == SkillKind.CLOSE:
+                grasp_attempts += 1
+                if state_after == GraspState.HOLDING:
+                    grasp_passes += 1
+            elif stop_reason == "grasp_verified":
+                grasp_attempts += 1
+                grasp_passes += 1
+            if stop_reason == "dropped_item":
+                transit_aborts += 1
+                cached_item_pt = None
+            if stop_reason == "released_item" and active_item:
+                world.mark_packed(active_item)
+                cached_item_pt = None
+                cached_item_name = None
+
+            history.append(
+                f"t={t:.1f}s {phase.value} {active_item or ''} "
+                f"(h={decision.height_cm:.0f}cm, assist={decision.assist_alpha:.2f}) "
+                f"-> {stop_reason}, servo={state_after.value}"
+            )
 
         return EpisodeResult(
             instruction=instruction,

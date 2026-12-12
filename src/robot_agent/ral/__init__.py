@@ -10,6 +10,7 @@ from robot_agent.ral.contracts import (
     SafetyVerdict,
     SkillGoal,
     SkillKind,
+    SupervisorDecision,
 )
 from robot_agent.ral.depth import (
     DA3MetricDepth,
@@ -19,7 +20,13 @@ from robot_agent.ral.depth import (
     depth_to_world_xyz,
     ray_plane_intersect_z,
 )
-from robot_agent.ral.reasoner import Molmo2ERReasoner, parse_instruction_items, parse_molmo2_points
+from robot_agent.ral.reasoner import (
+    Molmo2ERReasoner,
+    parse_instruction_items,
+    parse_molmo2_points,
+    parse_supervisor_decision,
+    step_instruction_for,
+)
 from robot_agent.ral.runtime import EpisodeResult, OpenRALLiteRuntime, SimHAL, draw_debug_frame
 from robot_agent.ral.safety import (
     ExecutionBudget,
@@ -61,6 +68,7 @@ __all__ = [
     "SkillGoal",
     "SkillKind",
     "SteerConfig",
+    "SupervisorDecision",
     "WorldState",
     "anchor_depth_at_point",
     "anchor_depth_to_table_plane",
@@ -76,7 +84,9 @@ __all__ = [
     "lift_point_to_3d",
     "parse_instruction_items",
     "parse_molmo2_points",
+    "parse_supervisor_decision",
     "path_clearance_z",
     "ray_plane_intersect_z",
     "residual_steer",
+    "step_instruction_for",
 ]

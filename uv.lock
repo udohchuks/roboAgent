@@ -2150,9 +2150,15 @@ dev = [
     { name = "pytest" },
     { name = "ruff" },
 ]
+ral = [
+    { name = "accelerate" },
+    { name = "einops" },
+    { name = "transformers" },
+]
 sim = [
     { name = "mink" },
     { name = "mujoco" },
+    { name = "opencv-python-headless" },
     { name = "pillow" },
     { name = "pyyaml" },
 ]
@@ -2165,16 +2171,20 @@ vla = [
 
 [package.metadata]
 requires-dist = [
+    { name = "accelerate", marker = "extra == 'ral'", specifier = ">=1.0" },
+    { name = "einops", marker = "extra == 'ral'", specifier = ">=0.8" },
     { name = "lerobot", extras = ["smolvla", "training", "dataset"], marker = "extra == 'vla'", specifier = ">=0.7.0" },
     { name = "mink", marker = "extra == 'sim'", specifier = ">=1.4.0" },
     { name = "mujoco", marker = "extra == 'sim'", specifier = ">=4.0.1" },
+    { name = "opencv-python-headless", marker = "extra == 'sim'", specifier = ">=4.10" },
     { name = "pillow", marker = "extra == 'sim'", specifier = ">=10.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pyyaml", marker = "extra == 'sim'", specifier = ">=6.0" },
     { name = "rerun-sdk", marker = "extra == 'viz'", specifier = ">=0.44" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
+    { name = "transformers", marker = "extra == 'ral'", specifier = ">=4.57" },
 ]
-provides-extras = ["sim", "dev", "viz", "vla"]
+provides-extras = ["sim", "dev", "viz", "vla", "ral"]
 
 [[package]]
 name = "ruff"

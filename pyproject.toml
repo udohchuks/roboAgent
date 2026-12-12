@@ -7,10 +7,11 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
-sim = ["mujoco>=4.0.1", "pyyaml>=6.0", "pillow>=10.0", "mink>=1.4.0"]
+sim = ["mujoco>=4.0.1", "pyyaml>=6.0", "pillow>=10.0", "mink>=1.4.0", "opencv-python-headless>=4.10"]
 dev = ["pytest>=8", "ruff>=0.6"]
 viz = ["rerun-sdk>=0.44"]
 vla = ["lerobot[smolvla,training,dataset]>=0.7.0"]
+ral = ["transformers>=4.57", "accelerate>=1.0", "einops>=0.8"]
 
 [project.scripts]
 view-scene = "robot_agent.tools.view_scene:main"

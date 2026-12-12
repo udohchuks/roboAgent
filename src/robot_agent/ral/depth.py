@@ -1,0 +1,136 @@
+"""Metric depth estimation using Depth Anything 3 (DA3METRIC-LARGE).
+
+Implements OpenRAL's canonical-focal conversion for ``depth-anything/DA3METRIC-LARGE``:
+    metric_depth_m = mean(fx_scaled, fy_scaled) * raw_depth / 300.0
+where ``fx_scaled, fy_scaled`` are scaled to the actual processed DA3 raster
+dimensions so both 4:3 and non-4:3 cameras convert accurately to metres.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import cv2
+import numpy as np
+
+from robot_agent.ral.contracts import CameraModel
+
+DEFAULT_DA3_MODEL = "depth-anything/DA3METRIC-LARGE"
+CANONICAL_FOCAL_PX = 300.0
+DEFAULT_PROCESS_RES = 504
+
+
+def canonical_to_metric_depth(
+    raw_depth: np.ndarray,
+    cam: CameraModel,
+    *,
+    canonical_focal_px: float = CANONICAL_FOCAL_PX,
+    process_res: int = DEFAULT_PROCESS_RES,
+) -> np.ndarray:
+    """Convert DA3METRIC-LARGE canonical-focal output to metric depth in metres."""
+    arr = np.squeeze(np.asarray(raw_depth, dtype=np.float32))
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D depth raster after squeeze, got shape {arr.shape}")
+
+    h_raw, w_raw = arr.shape
+    if (h_raw, w_raw) == (cam.height, cam.width):
+        scale = float(process_res) / float(max(cam.width, cam.height))
+        fx_scaled = float(cam.fx) * scale
+        fy_scaled = float(cam.fy) * scale
+    else:
+        fx_scaled = float(cam.fx) * (float(w_raw) / float(cam.width))
+        fy_scaled = float(cam.fy) * (float(h_raw) / float(cam.height))
+
+    focal_scaled = 0.5 * (fx_scaled + fy_scaled)
+    metric = arr * float(focal_scaled / canonical_focal_px)
+    if metric.shape != (cam.height, cam.width):
+        metric = cv2.resize(metric, (cam.width, cam.height), interpolation=cv2.INTER_LINEAR)
+    return metric.astype(np.float32, copy=False)
+
+
+def depth_to_world_xyz(depth_m: np.ndarray, cam: CameraModel) -> np.ndarray:
+    """Back-project a metric depth raster (H, W) into world 3D coordinates (H, W, 3)."""
+    d = np.asarray(depth_m, dtype=np.float64)
+    if d.shape[:2] != (cam.height, cam.width):
+        raise ValueError(
+            f"depth_m shape {d.shape[:2]} does not match camera {(cam.height, cam.width)}"
+        )
+    us = np.arange(cam.width, dtype=np.float64)[None, :]
+    vs = np.arange(cam.height, dtype=np.float64)[:, None]
+
+    # MuJoCo/OpenGL camera convention: +X right, +Y up, -Z forward
+    x_cam = ((us - cam.cx) / cam.fx) * d
+    y_cam = ((cam.cy - vs) / cam.fy) * d
+    z_cam = -d
+    p_cam = np.stack((x_cam, y_cam, z_cam), axis=-1)
+    return np.einsum("ij,hwj->hwi", cam.rot, p_cam) + cam.pos[None, None, :]
+
+
+class DA3MetricDepth:
+    """Lazy-loaded Depth Anything 3 Metric Large estimator for scene and wrist cameras."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str = DEFAULT_DA3_MODEL,
+        device: str = "auto",
+        process_res: int = DEFAULT_PROCESS_RES,
+        canonical_focal_px: float = CANONICAL_FOCAL_PX,
+        predictor_override: Callable[[np.ndarray], np.ndarray] | None = None,
+    ) -> None:
+        self.model_id = model_id
+        self._device = device
+        self.process_res = int(process_res)
+        self.canonical_focal_px = float(canonical_focal_px)
+        self._predictor_override = predictor_override
+        self._model: Any = None
+
+    def _ensure_loaded(self) -> None:
+        if self._model is not None or self._predictor_override is not None:
+            return
+        import torch
+        from depth_anything_3.api import DepthAnything3
+
+        dev = ("cuda" if torch.cuda.is_available() else "cpu") if self._device == "auto" else self._device
+        self._device = dev
+        self._model = DepthAnything3.from_pretrained(self.model_id).to(dev).eval()
+
+    def predict_raw(self, rgb: np.ndarray) -> np.ndarray:
+        """Predict raw canonical-focal depth map from a single RGB image."""
+        if self._predictor_override is not None:
+            return np.asarray(self._predictor_override(rgb), dtype=np.float32)
+        import torch
+        from PIL import Image
+
+        self._ensure_loaded()
+        pil = Image.fromarray(np.asarray(rgb, dtype=np.uint8))
+        # Let DA3 manage its own internal autocast around the network forward pass
+        with torch.inference_mode():
+            pred = self._model.inference(
+                [pil],
+                process_res=self.process_res,
+                process_res_method="upper_bound_resize",
+            )
+        raw = pred.depth
+        if isinstance(raw, torch.Tensor):
+            raw = raw.detach().float().cpu().numpy()
+        arr = np.squeeze(np.asarray(raw, dtype=np.float32))
+        return arr[0] if arr.ndim == 3 else arr
+
+    def predict_metric(self, rgb: np.ndarray, cam: CameraModel) -> np.ndarray:
+        """Return metric depth map in metres aligned to ``cam`` resolution."""
+        raw = self.predict_raw(rgb)
+        return canonical_to_metric_depth(
+            raw,
+            cam,
+            canonical_focal_px=self.canonical_focal_px,
+            process_res=self.process_res,
+        )
+
+    def predict_world_xyz(self, rgb: np.ndarray, cam: CameraModel) -> np.ndarray:
+        """Return dense (H, W, 3) world-frame 3D point map for ``cam``."""
+        depth_m = self.predict_metric(rgb, cam)
+        return depth_to_world_xyz(depth_m, cam)

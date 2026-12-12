@@ -46,17 +46,21 @@ cd "$REPO_DIR"
 git config --global --add safe.directory "$REPO_DIR"
 git pull --ff-only
 
-echo "[4/6] Syncing Python environment (sim, dev, viz, vla extras; --no-cache to save ~3.4 GB)..."
+echo "[4/6] Syncing Python environment (sim, dev, viz, vla, ral extras; --no-cache to save ~3.4 GB)..."
 if [ "${NO_VLA:-0}" = "1" ]; then
     uv sync --no-cache --extra sim --extra dev --extra viz
 else
-    uv sync --no-cache --extra sim --extra dev --extra viz --extra vla
+    uv sync --no-cache --extra sim --extra dev --extra viz --extra vla --extra ral
+    if ! uv run python -c "import depth_anything_3" 2>/dev/null; then
+        echo "  Installing Depth Anything 3 (DA3METRIC-LARGE)..."
+        uv pip install --no-cache --no-deps "git+https://github.com/ByteDance-Seed/Depth-Anything-3.git"
+    fi
 fi
 
-echo "[5/6] Running GPU render and PyTorch CUDA checks..."
+echo "[5/6] Running GPU render, PyTorch CUDA, and OpenRAL-Lite import checks..."
 uv run check-render --gl auto
 if [ "${NO_VLA:-0}" != "1" ]; then
-    uv run python -c "import torch; ok = torch.cuda.is_available(); name = torch.cuda.get_device_name(0) if ok else 'none'; print(f'PyTorch {torch.__version__} | CUDA available: {ok} | GPU: {name}'); assert ok, 'CUDA not available for PyTorch'"
+    uv run python -c "import cv2, torch, transformers; from depth_anything_3.api import DepthAnything3; ok = torch.cuda.is_available(); name = torch.cuda.get_device_name(0) if ok else 'none'; print(f'PyTorch {torch.__version__} | transformers {transformers.__version__} | CUDA: {ok} ({name}) | DA3 & cv2 OK'); assert ok, 'CUDA not available for PyTorch'"
 fi
 
 echo "[6/6] Persisting headless GPU rendering and /workspace cache env vars..."

@@ -32,11 +32,11 @@ class SteerConfig:
 
     enabled: bool = True
     far_alpha: float = 0.72          # assist ceiling when policy drifts far off-target (>= near_dist_m)
-    near_alpha: float = 0.35         # gentle fine-alignment weight near the target (at peak_dist_m)
+    near_alpha: float = 0.60         # fine-alignment weight near the target (at peak_dist_m)
     deadband_m: float = 0.006        # fade to zero within 6 mm (SmolVLA keeps 100%)
     near_dist_m: float = 0.090       # error distance at which assist reaches far_alpha
     peak_dist_m: float = 0.025       # error distance at which assist reaches near_alpha
-    max_residual_deg: float = 10.0   # per-tick cap on residual nudge (LeRobot degrees)
+    max_residual_deg: float = 45.0   # spatial residual cap (SafetyKernel limits per-tick velocity)
 
 
 @dataclass(frozen=True)

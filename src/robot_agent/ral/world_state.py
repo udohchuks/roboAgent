@@ -147,7 +147,8 @@ def apply_asymmetric_jaw_offset(
     along ``-jaw_yaw``. Shifting by ``fixed_jaw_offset_m - (0.5 * est_width_m + clearance_m)``
     keeps the fixed jaw clear of the object's edge during top-down lowering.
     """
-    offset = float(fixed_jaw_offset_m) - (0.5 * float(est_width_m) + float(clearance_m))
+    # Clamp offset to physical jaw geometry so background depth outliers never push off-center
+    offset = float(np.clip(float(fixed_jaw_offset_m) - (0.5 * float(est_width_m) + float(clearance_m)), -0.018, 0.005))
     out = np.asarray(target_xy[:2], dtype=np.float64).copy()
     out[0] += offset * math.cos(float(jaw_yaw))
     out[1] += offset * math.sin(float(jaw_yaw))

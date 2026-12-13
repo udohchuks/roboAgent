@@ -254,6 +254,7 @@ class OpenRALLiteRuntime:
                 yaw_rad=goal.yaw_rad,
                 allow_flip=not lock_yaw,
                 min_z_floor=goal.min_z_floor,
+                max_residual_deg_override=(min(9.0, self.steer_cfg.max_residual_deg) if goal.smooth_carry else None),
                 cached_ik_lr=cached_ik,
                 steer_cfg=self.steer_cfg,
                 safety_cfg=self.safety_cfg,
@@ -449,7 +450,7 @@ class OpenRALLiteRuntime:
                         table_z=world.table_z,
                         fallback_yaw=base_yaw,
                         radius_px=45,
-                        min_elev_m=0.004,
+                        min_elev_m=0.006,
                     )
                     if scene_pt is not None and world.xyz_scene is not None
                     else (base_yaw, 0.040)
@@ -512,7 +513,7 @@ class OpenRALLiteRuntime:
                                     table_z=world.table_z,
                                     fallback_yaw=grasp_yaw,
                                     radius_px=120,
-                                    min_elev_m=0.003,
+                                    min_elev_m=0.006,
                                     default_width_m=est_width_m,
                                 )
 

@@ -113,6 +113,7 @@ def residual_steer(
     allow_flip: bool = True,
     min_z_floor: float | None = None,
     alpha_ceiling: float | None = None,
+    max_residual_deg_override: float | None = None,
     cached_ik_lr: dict[str, float] | None = None,
     steer_cfg: SteerConfig | None = None,
     safety_cfg: SafetyConfig | None = None,
@@ -162,14 +163,15 @@ def residual_steer(
     if ik_lr is None:
         return proposed, 0.0, None
 
+    res_cap = float(scfg.max_residual_deg if max_residual_deg_override is None else max_residual_deg_override)
     pos_keys = ARM_KEYS[:4]
     pos_deltas = {k: alpha * (ik_lr[k] - proposed[k]) for k in pos_keys}
     max_pos = max((abs(v) for v in pos_deltas.values()), default=0.0)
-    scale = min(1.0, scfg.max_residual_deg / max_pos) if max_pos > 1e-6 else 1.0
+    scale = min(1.0, res_cap / max_pos) if max_pos > 1e-6 else 1.0
     for k in pos_keys:
         proposed[k] = float(proposed[k] + pos_deltas[k] * scale)
     rk = ARM_KEYS[4]
-    roll_delta = float(np.clip(alpha * (ik_lr[rk] - proposed[rk]), -scfg.max_residual_deg, scfg.max_residual_deg))
+    roll_delta = float(np.clip(alpha * (ik_lr[rk] - proposed[rk]), -res_cap, res_cap))
     proposed[rk] = float(proposed[rk] + roll_delta)
     return proposed, alpha, ik_lr
 

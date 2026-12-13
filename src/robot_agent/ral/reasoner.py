@@ -384,6 +384,36 @@ class Molmo2ERReasoner:
         pts = parse_molmo2_points(raw, w, h, camera=camera, label=item)
         return (pts[0] if pts else None), raw
 
+    def point_grasp_wrist_grid(
+        self,
+        item: str,
+        wrist_rgb: np.ndarray,
+    ) -> tuple[Point2D | None, str]:
+        """Point to ``item`` on a 0-100 coordinate-gridded wrist camera image (for retries)."""
+        from robot_agent.ral.interact_token import draw_wrist_grid
+
+        h, w = wrist_rgb.shape[:2]
+        gridded = draw_wrist_grid(wrist_rgb, step=20)
+        prompt = (
+            f"This wrist camera view has a 0-100 coordinate grid (x left-to-right, y top-to-bottom). "
+            f"Point to the exact grasp center of the {item}. "
+            "Ignore the robot gripper fingers and other objects. "
+            "If the item is not visible, reply NONE."
+        )
+        raw = self._ask([gridded], prompt, max_new_tokens=96)
+        if re.search(r"\bnone\b", raw.lower()) and "<point" not in raw.lower():
+            return None, raw
+        pts = parse_molmo2_points(raw, w, h, camera="wrist", label=item)
+        if pts:
+            return pts[0], raw
+        # Fallback: parse plain "(x, y)" 0-100 grid coordinates if model answered numerically.
+        m_pair = re.search(r"(\d{1,3}(?:\.\d+)?)\s*[, ]\s*(\d{1,3}(?:\.\d+)?)", raw)
+        if m_pair:
+            rx, ry = float(m_pair.group(1)), float(m_pair.group(2))
+            if 0.0 <= rx <= 100.0 and 0.0 <= ry <= 100.0:
+                return Point2D(u=(rx / 100.0) * float(w), v=(ry / 100.0) * float(h), camera="wrist", label=item), raw
+        return None, raw
+
     def point_place(self, item: str, scene_rgb: np.ndarray) -> tuple[Point2D | None, str]:
         """Point to an empty free interior spot inside the container for placing ``item``."""
         h, w = scene_rgb.shape[:2]

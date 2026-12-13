@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 
 from robot_agent.data.video_frames import read_frames
+from robot_agent.ral.interact_token import STATE_WITH_INTERACT_NAMES
 from robot_agent.sim.units import JOINT_NAMES
 
 
@@ -39,12 +40,42 @@ def _find_runs(folders: list[Path]) -> list[Path]:
     return runs
 
 
-def _features(size: tuple[int, int]) -> dict[str, dict[str, Any]]:
+class _NoRender:
+    """Renderer stand-in for kinematics-only InteractToken projection during export."""
+
+    def render(self, data: Any, camera: str) -> None:
+        raise RuntimeError("Export token projection must not render cameras")
+
+
+def _trim_trailing_hold(
+    action: np.ndarray,
+    start: int,
+    end: int,
+    *,
+    max_hold_frames: int,
+    tol: float = 0.05,
+) -> int:
+    """Trim redundant static hold tails at the end of a step episode down to ``max_hold_frames``."""
+    if max_hold_frames <= 0 or end - start + 1 <= max_hold_frames + 2:
+        return end
+    hold_count = 0
+    for i in range(end, start, -1):
+        if float(np.max(np.abs(action[i] - action[i - 1]))) <= tol:
+            hold_count += 1
+        else:
+            break
+    if hold_count > max_hold_frames:
+        return end - (hold_count - max_hold_frames)
+    return end
+
+
+def _features(size: tuple[int, int], *, interact_token: bool = False) -> dict[str, dict[str, Any]]:
     w, h = size
-    names = list(JOINT_NAMES)
+    state_names = list(STATE_WITH_INTERACT_NAMES) if interact_token else list(JOINT_NAMES)
+    action_names = list(JOINT_NAMES)
     return {
-        "observation.state": {"dtype": "float32", "shape": (len(names),), "names": names},
-        "action": {"dtype": "float32", "shape": (len(names),), "names": names},
+        "observation.state": {"dtype": "float32", "shape": (len(state_names),), "names": state_names},
+        "action": {"dtype": "float32", "shape": (len(action_names),), "names": action_names},
         "observation.images.scene": {"dtype": "video", "shape": (h, w, 3), "names": ["height", "width", "channels"]},
         "observation.images.wrist": {"dtype": "video", "shape": (h, w, 3), "names": ["height", "width", "channels"]},
     }
@@ -74,22 +105,65 @@ def export_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--cache-run-video", action="store_true", help="Decode each run's MP4 once in memory (much faster when a run has many episodes).")
     parser.add_argument("--skip-replay", action="store_true", help="Skip the (slow) replay check.")
     parser.add_argument("--min-frames", type=int, default=8)
+    parser.add_argument(
+        "--interact-token",
+        action="store_true",
+        help="Append 8-float slim InteractToken (scene_uv, grasp_axis, clearance, wrist_uv) to observation.state.",
+    )
+    parser.add_argument(
+        "--copies",
+        default="A,B,C",
+        help="Comma-separated copy letters to include (e.g. 'B,C' to skip full-run Copy A).",
+    )
+    parser.add_argument(
+        "--max-hold-frames",
+        type=int,
+        default=0,
+        help="Trim static trailing hold frames per episode to at most N frames (0 keeps all).",
+    )
+    parser.add_argument("--token-seed", type=int, default=42, help="RNG seed for InteractToken noise/dropout.")
     args = parser.parse_args(argv)
 
     from robot_agent.data import checks
-    from robot_agent.data.export_plan import plan_run
+    from robot_agent.data.export_plan import TrainingEpisode, plan_run
     from robot_agent.data.instructions import load_menu
     from robot_agent.data.raw_record import load_raw_run
     from robot_agent.sim.config import load_scene_config
     from robot_agent.sim.objects import load_catalog
 
+    allowed_copies = {c.strip().upper() for c in str(args.copies).split(",") if c.strip()}
     menu = load_menu()
     run_dirs = _find_runs(args.raw)
     runs = [load_raw_run(d) for d in run_dirs]
     if not runs:
         print("No raw runs found.", file=sys.stderr)
         return 1
-    episodes = [ep for run in runs for ep in plan_run(run, menu, args.min_frames)]
+    episodes = [
+        ep
+        for run in runs
+        for ep in plan_run(run, menu, args.min_frames)
+        if ep.copy in allowed_copies
+    ]
+    if args.max_hold_frames > 0:
+        by_dir_plan = {r.run_dir: r for r in runs}
+        trimmed: list[TrainingEpisode] = []
+        for ep in episodes:
+            act = by_dir_plan[ep.run_dir].frames["action_label"]
+            new_end = _trim_trailing_hold(act, ep.start, ep.end, max_hold_frames=args.max_hold_frames)
+            if new_end - ep.start + 1 >= args.min_frames:
+                trimmed.append(
+                    TrainingEpisode(
+                        copy=ep.copy,
+                        run_dir=ep.run_dir,
+                        seed=ep.seed,
+                        mode=ep.mode,
+                        start=ep.start,
+                        end=new_end,
+                        prompt=ep.prompt,
+                        step=ep.step,
+                    )
+                )
+        episodes = trimmed
 
     report: dict[str, Any] = {
         "runs": len(runs),
@@ -102,7 +176,7 @@ def export_cli(argv: list[str] | None = None) -> int:
     if not args.skip_replay:
         report["replay"] = checks.check_replay(runs, load_scene_config(), load_catalog())
     failed = [name for name in ("perturbations", "masks", "split", "replay") if report.get(name, {}).get("passed") is False]
-    if report["holds"]["checked"] != report["holds"]["passed"]:
+    if report["holds"]["checked"] != report["holds"]["passed"] and args.max_hold_frames <= 0:
         failed.append("holds")
     report["failed_checks"] = failed
     args.out.mkdir(parents=True, exist_ok=True)
@@ -154,7 +228,7 @@ def export_cli(argv: list[str] | None = None) -> int:
         root=ds_root,
         fps=fps,
         robot_type="so101_follower",
-        features=_features(size),
+        features=_features(size, interact_token=bool(args.interact_token)),
         use_videos=True,
         rgb_encoder=RGBEncoderConfig(vcodec=args.vcodec, preset=args.preset),
         streaming_encoding=args.streaming,
@@ -163,6 +237,37 @@ def export_cli(argv: list[str] | None = None) -> int:
         metadata_buffer_size=200,
     )
     by_dir = {r.run_dir: r for r in runs}
+    tokens_by_dir: dict[Path, np.ndarray] = {}
+    if args.interact_token:
+        from robot_agent.ral.interact_token import (
+            TokenNoiseConfig,
+            compute_training_interact_tokens,
+        )
+        from robot_agent.sim.follower import SimFollower
+        from robot_agent.tasks import packing
+
+        catalog = load_catalog()
+        scene_cam_name = scene_cfg.cameras["scene"].name_in_model or "scene"
+        wrist_cam_name = scene_cfg.cameras["wrist"].name_in_model or "wrist_cam"
+        tok_rng = np.random.default_rng(int(args.token_seed))
+        for r in runs:
+            ep_spec = packing.generate(int(r.meta["seed"]), catalog=catalog)
+            follower = SimFollower(scene_cfg, items=ep_spec.items, catalog=catalog, renderer_override=_NoRender())
+            try:
+                tokens_by_dir[r.run_dir] = compute_training_interact_tokens(
+                    r,
+                    follower.model,
+                    follower.data,
+                    catalog,
+                    scene_cam=scene_cam_name,
+                    wrist_cam=wrist_cam_name,
+                    image_size=size,
+                    noise_cfg=TokenNoiseConfig(),
+                    rng=tok_rng,
+                )
+            finally:
+                follower.close()
+        print(f"Computed slim InteractTokens for {len(tokens_by_dir)} raw runs.", flush=True)
     cached_dir: Path | None = None
     cached_scene: np.ndarray | None = None
     cached_wrist: np.ndarray | None = None
@@ -178,7 +283,12 @@ def export_cli(argv: list[str] | None = None) -> int:
 
     for k, ep in enumerate(episodes):
         run = by_dir[ep.run_dir]
-        state = run.frames["state"]
+        raw_state = run.frames["state"]
+        if args.interact_token:
+            tok_arr = tokens_by_dir[ep.run_dir]
+            state = np.concatenate([raw_state.astype(np.float32), tok_arr.astype(np.float32)], axis=1)
+        else:
+            state = raw_state
         action = run.frames["action_label"]
         if args.cache_run_video:
             if cached_dir != ep.run_dir:

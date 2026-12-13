@@ -1,5 +1,13 @@
 """OpenRAL-Lite: typed, zero-privilege dual-system harness for SO-101 manipulation."""
 
+from robot_agent.ral.checks import (
+    CheckThresholds,
+    apply_safety_hold,
+    check_box_margin,
+    check_ee_settled,
+    check_servo_grasp,
+    check_wrist_centered,
+)
 from robot_agent.ral.contracts import (
     BudgetMiss,
     CameraModel,
@@ -19,6 +27,20 @@ from robot_agent.ral.depth import (
     canonical_to_metric_depth,
     depth_to_world_xyz,
     ray_plane_intersect_z,
+)
+from robot_agent.ral.harness import HarnessConfig, InteractTokenHarness
+from robot_agent.ral.interact_token import (
+    INTERACT_DIM,
+    INTERACT_FIELD_NAMES,
+    STATE_WITH_INTERACT_NAMES,
+    InteractToken,
+    TokenNoiseConfig,
+    axis_angle_to_double_vec,
+    compute_training_interact_tokens,
+    draw_interact_overlay,
+    draw_wrist_grid,
+    estimate_2d_grasp_axis,
+    project_world_to_pixel,
 )
 from robot_agent.ral.reasoner import (
     Molmo2ERReasoner,
@@ -49,12 +71,19 @@ from robot_agent.ral.world_state import (
 )
 
 __all__ = [
+    "INTERACT_DIM",
+    "INTERACT_FIELD_NAMES",
+    "STATE_WITH_INTERACT_NAMES",
     "BudgetMiss",
     "CameraModel",
+    "CheckThresholds",
     "DA3MetricDepth",
     "EpisodeResult",
     "ExecutionBudget",
     "GraspState",
+    "HarnessConfig",
+    "InteractToken",
+    "InteractTokenHarness",
     "Molmo2ERReasoner",
     "OpenRALLiteRuntime",
     "Point2D",
@@ -69,15 +98,26 @@ __all__ = [
     "SkillKind",
     "SteerConfig",
     "SupervisorDecision",
+    "TokenNoiseConfig",
     "WorldState",
     "anchor_depth_at_point",
     "anchor_depth_to_table_plane",
     "apply_asymmetric_jaw_offset",
+    "apply_safety_hold",
+    "axis_angle_to_double_vec",
     "canonical_to_metric_depth",
+    "check_box_margin",
+    "check_ee_settled",
+    "check_servo_grasp",
+    "check_wrist_centered",
     "close_ramp_schedule",
     "compute_steering_alpha",
+    "compute_training_interact_tokens",
     "depth_to_world_xyz",
     "draw_debug_frame",
+    "draw_interact_overlay",
+    "draw_wrist_grid",
+    "estimate_2d_grasp_axis",
     "estimate_local_grasp_pose",
     "estimate_local_grasp_yaw",
     "fk_from_action",
@@ -86,6 +126,7 @@ __all__ = [
     "parse_molmo2_points",
     "parse_supervisor_decision",
     "path_clearance_z",
+    "project_world_to_pixel",
     "ray_plane_intersect_z",
     "residual_steer",
     "step_instruction_for",

@@ -157,6 +157,8 @@ class SmolVLALeader:
         self._chunk_index: int = 0
         self._chunk_step: int = 0
         self._last_inference_ms: float = 0.0
+        self._interact_token: np.ndarray | None = None
+        self._expected_state_dim: int = len(JOINT_NAMES)
 
         if policy_override is not None:
             self._policy = policy_override
@@ -173,6 +175,10 @@ class SmolVLALeader:
             self._n_action_steps: int | None = getattr(
                 getattr(policy_override, "config", None), "n_action_steps", None
             )
+            ov_feats = getattr(getattr(policy_override, "config", None), "input_features", None) or {}
+            ov_state = ov_feats.get("observation.state")
+            if ov_state is not None and getattr(ov_state, "shape", None):
+                self._expected_state_dim = int(ov_state.shape[0])
             return
 
         if not smolvla_available():
@@ -202,6 +208,9 @@ class SmolVLALeader:
             preprocessor_overrides={"device_processor": {"device": self._device}},
         )
         self._image_keys = list(policy.config.image_features.keys())
+        state_feat = (policy.config.input_features or {}).get("observation.state")
+        if state_feat is not None and getattr(state_feat, "shape", None):
+            self._expected_state_dim = int(state_feat.shape[0])
         self._n_action_steps = self.cfg.n_action_steps if self.cfg.n_action_steps is not None else getattr(policy.config, "n_action_steps", None)
 
     @property
@@ -267,11 +276,43 @@ class SmolVLALeader:
         if hasattr(self._policy, "reset"):
             self._policy.reset()
 
+    @property
+    def expected_state_dim(self) -> int:
+        """Expected length of ``observation.state`` for the loaded policy."""
+        return self._expected_state_dim
+
+    def set_interact_token(self, token: np.ndarray | None, *, clear_queue: bool = False) -> None:
+        """Set the continuous InteractToken vector appended to ``observation.state``."""
+        if token is None:
+            self._interact_token = None
+        else:
+            self._interact_token = np.asarray(token, dtype=np.float32).reshape(-1)
+        if clear_queue:
+            self._chunk_queue.clear()
+            self._last_chunk = None
+            self._chunk_step = 0
+            if hasattr(self._policy, "reset"):
+                self._policy.reset()
+
     def _build_batch(self, obs: dict[str, Any]) -> dict[str, Any]:
-        state_vec = np.array(
+        joint_vec = np.array(
             [float(obs[f"{j}.pos"]) for j in JOINT_NAMES],
             dtype=np.float32,
         )
+        if self._expected_state_dim > len(JOINT_NAMES):
+            extra_dim = self._expected_state_dim - len(JOINT_NAMES)
+            raw_tok = obs.get("interact_token", self._interact_token)
+            if raw_tok is not None:
+                tok_arr = np.asarray(raw_tok, dtype=np.float32).reshape(-1)
+                if tok_arr.size < extra_dim:
+                    tok_arr = np.pad(tok_arr, (0, extra_dim - tok_arr.size))
+                else:
+                    tok_arr = tok_arr[:extra_dim]
+            else:
+                tok_arr = np.zeros(extra_dim, dtype=np.float32)
+            state_vec = np.concatenate([joint_vec, tok_arr], axis=0)
+        else:
+            state_vec = joint_vec
         cam_map = map_cameras_to_policy_keys(obs, self._image_keys, self.cfg.camera_order)
 
         if not self._use_torch:

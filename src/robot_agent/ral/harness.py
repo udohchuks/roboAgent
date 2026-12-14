@@ -42,14 +42,14 @@ class HarnessConfig:
 
     max_attempts_per_item: int = 3
     max_total_cycles: int = 12
-    approach_steps: int = 80
+    approach_steps: int = 85
     lower_steps: int = 65
-    close_steps: int = 40
+    close_steps: int = 42
     lift_steps: int = 45
-    transfer_steps: int = 115
+    transfer_steps: int = 125
     lower_place_steps: int = 55
-    release_steps: int = 30
-    retreat_steps: int = 40
+    release_steps: int = 32
+    retreat_steps: int = 42
     use_wrist_grid_pointer: bool = True
 
 
@@ -104,6 +104,7 @@ class InteractTokenHarness:
         hud_prefix: str,
         smooth_carry: bool = False,
         stop_on_settle: bool = True,
+        min_settle_ticks: int | None = None,
         stop_on_holding: bool = False,
         stop_on_open: bool = False,
         check_transit: bool = False,
@@ -168,11 +169,16 @@ class InteractTokenHarness:
 
             if check_transit and step_i >= self.thresholds.chunk0_guard_ticks and state == GraspState.EMPTY:
                 return False, state, obs, t, steps_used
-            if stop_on_holding and step_i >= 10 and state == GraspState.HOLDING:
+            if stop_on_holding and step_i >= self.thresholds.min_close_ticks and state == GraspState.HOLDING:
                 return True, state, obs, t, steps_used
-            if stop_on_open and step_i >= 8 and state == GraspState.OPEN:
+            if stop_on_open and step_i >= 12 and state == GraspState.OPEN:
                 return True, state, obs, t, steps_used
-            if stop_on_settle and check_ee_settled(ee_hist, step_in_skill=step_i, thresholds=self.thresholds):
+            if stop_on_settle and check_ee_settled(
+                ee_hist,
+                step_in_skill=step_i,
+                thresholds=self.thresholds,
+                min_ticks_override=min_settle_ticks,
+            ):
                 settled = True
                 break
 
@@ -254,6 +260,7 @@ class InteractTokenHarness:
                 item=item,
                 token=grasp_tok,
                 max_steps=self.cfg.approach_steps,
+                min_settle_ticks=35,
                 obs=obs,
                 t=t,
                 frames=frames,
@@ -380,6 +387,7 @@ class InteractTokenHarness:
                 item=item,
                 token=place_tok,
                 max_steps=self.cfg.transfer_steps,
+                min_settle_ticks=65,
                 obs=obs,
                 t=t,
                 frames=frames,

@@ -21,9 +21,10 @@ class CheckThresholds:
     """Tunable thresholds for the fixed check library."""
 
     chunk0_guard_ticks: int = 4       # ignore chunk-0 gripper spike right after vla.reset()
-    settle_window: int = 8            # consecutive ticks required to declare EE settled
-    settle_tol_m: float = 0.0045      # max EE displacement across settle window (m)
-    min_skill_ticks: int = 12         # minimum ticks before settle check can stop a skill
+    settle_window: int = 12           # consecutive ticks required to declare EE settled
+    settle_tol_m: float = 0.0025      # max EE displacement across settle window (m)
+    min_skill_ticks: int = 30         # minimum ticks before settle check can stop a skill
+    min_close_ticks: int = 24         # minimum clamping dwell ticks before stop_on_holding
     wrist_center_tol_norm: float = 0.16  # max normalized distance from wrist image center
     box_edge_margin_px: int = 18      # min distance from image/box borders for safe release
 
@@ -52,10 +53,12 @@ def check_ee_settled(
     *,
     step_in_skill: int,
     thresholds: CheckThresholds | None = None,
+    min_ticks_override: int | None = None,
 ) -> bool:
     """Return True once the end effector has settled (pure proprioceptive FK check)."""
     cfg = CheckThresholds() if thresholds is None else thresholds
-    if step_in_skill < cfg.min_skill_ticks or len(ee_history) < cfg.settle_window:
+    min_ticks = cfg.min_skill_ticks if min_ticks_override is None else int(min_ticks_override)
+    if step_in_skill < min_ticks or len(ee_history) < cfg.settle_window:
         return False
     pts = list(ee_history)[-cfg.settle_window :]
     disp = float(np.linalg.norm(pts[-1] - pts[0]))

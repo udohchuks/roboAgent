@@ -125,6 +125,7 @@ def main() -> None:
         f"--policy.path={init_dir}",
         f"--dataset.repo_id={args.dataset_repo_id}",
         f"--dataset.root={args.dataset_root}",
+        "--dataset.video_backend=pyav",
         f"--output_dir={args.output_dir}",
         f"--rename_map={json.dumps(rename_dict)}",
         f"--steps={args.steps}",

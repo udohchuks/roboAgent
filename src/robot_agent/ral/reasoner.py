@@ -406,12 +406,16 @@ class Molmo2ERReasoner:
         pts = parse_molmo2_points(raw, w, h, camera="wrist", label=item)
         if pts:
             return pts[0], raw
-        # Fallback: parse plain "(x, y)" 0-100 grid coordinates if model answered numerically.
-        m_pair = re.search(r"(\d{1,3}(?:\.\d+)?)\s*[, ]\s*(\d{1,3}(?:\.\d+)?)", raw)
+        # Fallback: parse plain "(x, y)" coordinates (0-1 normalized, 0-100 grid, or 0-1000).
+        m_pair = re.search(r"(\d+(?:\.\d+)?)\s*[, ]\s*(\d+(?:\.\d+)?)", raw)
         if m_pair:
             rx, ry = float(m_pair.group(1)), float(m_pair.group(2))
+            if 0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0:
+                return Point2D(u=rx * float(w), v=ry * float(h), camera="wrist", label=item), raw
             if 0.0 <= rx <= 100.0 and 0.0 <= ry <= 100.0:
                 return Point2D(u=(rx / 100.0) * float(w), v=(ry / 100.0) * float(h), camera="wrist", label=item), raw
+            if 0.0 <= rx <= 1000.0 and 0.0 <= ry <= 1000.0:
+                return Point2D(u=(rx / 1000.0) * float(w), v=(ry / 1000.0) * float(h), camera="wrist", label=item), raw
         return None, raw
 
     def point_place(self, item: str, scene_rgb: np.ndarray) -> tuple[Point2D | None, str]:

@@ -413,7 +413,7 @@ def compute_training_interact_tokens(
         if is_grasp:
             target_xyz = np.asarray(item_pos[i, oid], dtype=np.float64)
             obj_name = run.items[oid]
-            spec = catalog.get(obj_name)
+            spec = catalog.objects[obj_name]
             finger_yaw, _ = _grasp_yaw_and_width(spec, item_quat[i, oid])
             p0_u, p0_v, ok0 = project_world_to_pixel(target_xyz, scam)
             d_world = np.array([math.cos(finger_yaw), math.sin(finger_yaw), 0.0], dtype=np.float64)

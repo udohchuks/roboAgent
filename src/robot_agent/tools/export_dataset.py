@@ -104,6 +104,7 @@ def export_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--video-mb", type=int, default=5, help="Target MP4 chunk size in MB (larger = fewer muxes).")
     parser.add_argument("--cache-run-video", action="store_true", help="Decode each run's MP4 once in memory (much faster when a run has many episodes).")
     parser.add_argument("--skip-replay", action="store_true", help="Skip the (slow) replay check.")
+    parser.add_argument("--skip-perturb-check", action="store_true", help="Do not fail export on perturbation lag check.")
     parser.add_argument("--min-frames", type=int, default=8)
     parser.add_argument(
         "--interact-token",
@@ -175,7 +176,8 @@ def export_cli(argv: list[str] | None = None) -> int:
     }
     if not args.skip_replay:
         report["replay"] = checks.check_replay(runs, load_scene_config(), load_catalog())
-    failed = [name for name in ("perturbations", "masks", "split", "replay") if report.get(name, {}).get("passed") is False]
+    check_names = ("masks", "split", "replay") if args.skip_perturb_check else ("perturbations", "masks", "split", "replay")
+    failed = [name for name in check_names if report.get(name, {}).get("passed") is False]
     if report["holds"]["checked"] != report["holds"]["passed"] and args.max_hold_frames <= 0:
         failed.append("holds")
     report["failed_checks"] = failed

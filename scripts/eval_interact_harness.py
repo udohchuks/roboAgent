@@ -10,6 +10,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+import torch
 
 from robot_agent.leaders.smolvla import SmolVLAConfig, SmolVLALeader
 from robot_agent.ral import (
@@ -77,6 +78,10 @@ def _run_eval_pass(
     reports: list[dict[str, Any]] = []
 
     for sd in seeds:
+        np.random.seed(sd)
+        torch.manual_seed(sd)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(sd)
         ep = generate(sd, catalog=catalog, task_cfg=pack_cfg)
         follower = SimFollower(scene_cfg, items=ep.items, catalog=catalog)
         follower.reset()
@@ -212,7 +217,7 @@ def main() -> None:
                     adaptive_chunk_horizon=True,
                     pre_descent_wrist_gate=False,
                     diversify_retry_axis=True,
-                    carry_boundary_blend_ticks=4,
+                    carry_boundary_blend_ticks=6,
                     latch_gripper=True,
                 ),
             ),
@@ -236,7 +241,7 @@ def main() -> None:
                     adaptive_chunk_horizon=True,
                     pre_descent_wrist_gate=False,
                     diversify_retry_axis=True,
-                    carry_boundary_blend_ticks=4,
+                    carry_boundary_blend_ticks=6,
                     latch_gripper=True,
                 ),
             ),
@@ -267,7 +272,7 @@ def main() -> None:
         adaptive_chunk_horizon=smart,
         pre_descent_wrist_gate=False,
         diversify_retry_axis=smart,
-        carry_boundary_blend_ticks=(4 if smart else 0),
+        carry_boundary_blend_ticks=(6 if smart else 0),
         latch_gripper=smart,
     )
     _run_eval_pass(

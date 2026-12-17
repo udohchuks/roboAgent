@@ -58,9 +58,9 @@ class HarnessConfig:
     max_attempts_per_item: int = 3
     max_total_cycles: int = 12
     approach_steps: int = 85
-    lower_steps: int = 70
+    lower_steps: int = 72
     close_steps: int = 42
-    lift_steps: int = 45
+    lift_steps: int = 52
     transfer_steps: int = 125
     lower_place_steps: int = 55
     release_steps: int = 32
@@ -72,12 +72,12 @@ class HarnessConfig:
     park_home_on_retry: bool = True
     # Zero-overhead / net-faster harness reliability upgrades:
     adaptive_chunk_horizon: bool = True
-    coarse_chunk_steps: int = 14         # smooth, 40% fewer VLM calls during transport/approach
-    fine_chunk_steps: int = 4            # tight 133ms closed-loop visual feedback during LOWER
-    close_chunk_steps: int = 8           # responsive clamping during CLOSE/RELEASE
+    coarse_chunk_steps: int = 18         # smooth minimum-jerk transport/approach + ~60% fewer VLM calls
+    fine_chunk_steps: int = 16           # execute full committed minimum-jerk descent arc
+    close_chunk_steps: int = 12          # steady clamping/placement arc
     pre_descent_wrist_gate: bool = False # micro-recenter disabled (double reset destabilizes approach)
     diversify_retry_axis: bool = True    # rotate grasp axis & defer cluttered items on retry
-    carry_boundary_blend_ticks: int = 4  # smooth exponential transition across carry boundaries
+    carry_boundary_blend_ticks: int = 6  # smooth exponential transition across carry boundaries
     latch_gripper: bool = True           # binary 1-DOF servo latch during close/carry/release
     wrist_max_detect_norm: float = 0.72  # reject outer-edge wrist distractor clicks (>5 sigma)
     wrist_clamp_norm: float = 0.34       # keep wrist_uv within 2.4-sigma training support
@@ -208,8 +208,8 @@ class InteractTokenHarness:
         close_sched = (
             close_ramp_schedule(
                 open_cmd=max(20.0, float(self.hal.joint_observation().get("gripper.pos", 50.0))),
-                ramp_steps=14,
-                hold_steps=max(16, max_steps - 14),
+                ramp_steps=6,
+                hold_steps=max(26, max_steps - 6),
             )
             if self.cfg.latch_gripper and phase == SkillKind.CLOSE
             else None
@@ -240,12 +240,18 @@ class InteractTokenHarness:
                 elif phase == SkillKind.RELEASE:
                     grip_cmd = max(float(vla_act.get("gripper.pos", 75.0)), 72.0)
 
+            min_z_floor = (
+                (float(self.hal.table_z) + 0.082)
+                if (self.cfg.latch_gripper and phase == SkillKind.TRANSFER)
+                else None
+            )
             verdict = apply_safety_hold(
                 self.kernel,
                 vla_act,
                 cur_lr,
                 smooth_carry=smooth_carry,
                 grip_cmd=grip_cmd,
+                min_z_floor=min_z_floor,
                 model=self.hal.model,
                 data_scratch=self._data_scratch,
                 site_id=self.hal.site_id,
@@ -597,6 +603,7 @@ class InteractTokenHarness:
                 frames=frames,
                 hud_prefix=hud,
                 smooth_carry=True,
+                stop_on_settle=not self.cfg.latch_gripper,
                 on_step=on_step,
                 status_fn=status_fn,
             )
@@ -690,6 +697,7 @@ class InteractTokenHarness:
                 frames=frames,
                 hud_prefix=hud,
                 smooth_carry=True,
+                stop_on_settle=not self.cfg.latch_gripper,
                 on_step=on_step,
                 status_fn=status_fn,
             )

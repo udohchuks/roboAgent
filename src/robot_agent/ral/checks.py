@@ -103,6 +103,7 @@ def apply_safety_hold(
     *,
     smooth_carry: bool = False,
     grip_cmd: float | None = None,
+    min_z_floor: float | None = None,
     model: object | None = None,
     data_scratch: object | None = None,
     site_id: int | None = None,
@@ -121,5 +122,5 @@ def apply_safety_hold(
         site_id=site_id,
         gripper_range=gripper_range,
         table_z=table_z,
-        min_z_floor=None,
+        min_z_floor=min_z_floor,
     )

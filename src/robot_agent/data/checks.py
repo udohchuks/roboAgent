@@ -93,7 +93,7 @@ def check_perturbations(runs: list[RawRun], return_s: float = 1.0, margin_deg: f
         returned: bool | None = None
         if p.get("end_tick") is not None:
             end = int(p["end_tick"])  # the tick the perturbation level returned to zero
-        elif kind in ("push", "wrist") and p.get("start_tick") is not None:
+        elif kind in ("push", "descend_push", "wrist") and p.get("start_tick") is not None:
             end = int(p["start_tick"]) + 2 * ramp + hold
         elif kind == "miss" and p.get("release_tick") is not None:
             end = int(p["release_tick"]) + ramp

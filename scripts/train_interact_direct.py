@@ -36,6 +36,7 @@ from robot_agent.ral.interact_token import (
     INTERACT_DIM,
     TokenNoiseConfig,
     compute_training_interact_tokens,
+    crop_target_fovea,
 )
 from robot_agent.sim.config import load_scene_config
 from robot_agent.sim.follower import SimFollower
@@ -98,8 +99,9 @@ def _precompute_one_run(args_tuple: tuple[str, list[str], int]) -> dict[str, Any
 
     action = run.frames["action_label"].astype(np.float32)
     state = run.frames["state"].astype(np.float32)
+    inc_cont_act = "D" in allowed_copies
     episodes_out: list[dict[str, Any]] = []
-    for ep in plan_run(run, menu, min_frames=8):
+    for ep in plan_run(run, menu, min_frames=8, include_continuous_actions=inc_cont_act):
         if ep.copy not in allowed_copies:
             continue
         new_end = _trim_trailing_hold(action, ep.start, ep.end, max_hold_frames=max_hold_frames)
@@ -122,7 +124,7 @@ def _precompute_one_run(args_tuple: tuple[str, list[str], int]) -> dict[str, Any
     }
 
 
-def _decode_mp4_rgb(mp4_path: str, *, resize_wh: tuple[int, int] | None = (320, 240)) -> np.ndarray:
+def _decode_mp4_rgb(mp4_path: str, *, resize_wh: tuple[int, int] | None = (640, 480)) -> np.ndarray:
     frames: list[np.ndarray] = []
     with av.open(mp4_path) as container:
         for fr in container.decode(video=0):
@@ -133,9 +135,32 @@ def _decode_mp4_rgb(mp4_path: str, *, resize_wh: tuple[int, int] | None = (320, 
     return np.stack(frames, axis=0)
 
 
-def _load_run_videos(rec: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+def _load_run_videos(
+    args_pair: tuple[dict[str, Any], tuple[int, int]],
+) -> tuple[np.ndarray, np.ndarray]:
+    rec, resize_wh = args_pair
     d = Path(rec["run_dir"])
-    return _decode_mp4_rgb(str(d / "scene.mp4")), _decode_mp4_rgb(str(d / "wrist.mp4"))
+    return (
+        _decode_mp4_rgb(str(d / "scene.mp4"), resize_wh=resize_wh),
+        _decode_mp4_rgb(str(d / "wrist.mp4"), resize_wh=resize_wh),
+    )
+
+
+def _sample_episode_noise(
+    rng: np.random.Generator,
+    ncfg: TokenNoiseConfig,
+    width: float = 640.0,
+    height: float = 480.0,
+) -> tuple[float, float, float, bool, float, float]:
+    """Sample segment-consistent VLM pointing bias and wrist dropout for one episode draw."""
+    sigma = ncfg.scene_outlier_px if rng.random() < ncfg.scene_outlier_prob else ncfg.scene_bias_px
+    du = (float(rng.normal(0.0, sigma)) * (2.0 / width)) if sigma > 0.0 else 0.0
+    dv = (float(rng.normal(0.0, sigma)) * (2.0 / height)) if sigma > 0.0 else 0.0
+    dtheta = math.radians(float(rng.normal(0.0, ncfg.axis_bias_deg))) if ncfg.axis_bias_deg > 0.0 else 0.0
+    wrist_drop = bool(rng.random() < ncfg.wrist_dropout_prob)
+    w_du = (float(rng.normal(0.0, ncfg.wrist_noise_px)) * (2.0 / width)) if ncfg.wrist_noise_px > 0.0 else 0.0
+    w_dv = (float(rng.normal(0.0, ncfg.wrist_noise_px)) * (2.0 / height)) if ncfg.wrist_noise_px > 0.0 else 0.0
+    return du, dv, dtheta, wrist_drop, w_du, w_dv
 
 
 def _apply_dynamic_token_noise(
@@ -144,33 +169,42 @@ def _apply_dynamic_token_noise(
     ncfg: TokenNoiseConfig,
     width: float = 640.0,
     height: float = 480.0,
+    ep_noise: tuple[float, float, float, bool, float, float] | None = None,
 ) -> np.ndarray:
-    """Apply realistic Molmo2-ER perception noise and 40% wrist dropout on the fly."""
+    """Apply realistic segment-consistent Molmo2-ER bias + frame jitter + 40% wrist dropout."""
+    du, dv, dtheta, wrist_drop, w_du, w_dv = (
+        _sample_episode_noise(rng, ncfg, width=width, height=height) if ep_noise is None else ep_noise
+    )
     tok = clean_tok.copy()
     active_scene = (abs(float(tok[0])) > 1e-4) or (abs(float(tok[1])) > 1e-4)
     if active_scene:
-        sigma = ncfg.scene_outlier_px if rng.random() < ncfg.scene_outlier_prob else ncfg.scene_bias_px
-        if sigma > 0.0:
-            du = float(rng.normal(0.0, sigma)) * (2.0 / width)
-            dv = float(rng.normal(0.0, sigma)) * (2.0 / height)
-            tok[0] = float(np.clip(tok[0] + du, -1.0, 1.0))
-            tok[1] = float(np.clip(tok[1] + dv, -1.0, 1.0))
-        if ncfg.axis_bias_deg > 0.0 and (abs(float(tok[2])) > 1e-3 or abs(float(tok[3])) > 1e-3):
-            theta = 0.5 * math.atan2(float(tok[3]), float(tok[2]))
-            theta += math.radians(float(rng.normal(0.0, ncfg.axis_bias_deg)))
+        ju = (float(rng.normal(0.0, ncfg.scene_frame_jitter_px)) * (2.0 / width)) if ncfg.scene_frame_jitter_px > 0.0 else 0.0
+        jv = (float(rng.normal(0.0, ncfg.scene_frame_jitter_px)) * (2.0 / height)) if ncfg.scene_frame_jitter_px > 0.0 else 0.0
+        tok[0] = float(np.clip(tok[0] + du + ju, -1.0, 1.0))
+        tok[1] = float(np.clip(tok[1] + dv + jv, -1.0, 1.0))
+        if abs(dtheta) > 0.0 and (abs(float(tok[2])) > 1e-3 or abs(float(tok[3])) > 1e-3):
+            theta = 0.5 * math.atan2(float(tok[3]), float(tok[2])) + dtheta
             tok[2] = math.cos(2.0 * theta)
             tok[3] = math.sin(2.0 * theta)
 
     if tok[7] >= 0.5:
-        if rng.random() < ncfg.wrist_dropout_prob:
+        if wrist_drop:
             tok[5] = 0.0
             tok[6] = 0.0
             tok[7] = 0.0
-        elif ncfg.wrist_noise_px > 0.0:
-            du = float(rng.normal(0.0, ncfg.wrist_noise_px)) * (2.0 / width)
-            dv = float(rng.normal(0.0, ncfg.wrist_noise_px)) * (2.0 / height)
-            tok[5] = float(np.clip(tok[5] + du, -1.0, 1.0))
-            tok[6] = float(np.clip(tok[6] + dv, -1.0, 1.0))
+        else:
+            jwu = (float(rng.normal(0.0, 1.0)) * (2.0 / width))
+            jwv = (float(rng.normal(0.0, 1.0)) * (2.0 / height))
+            wu = float(np.clip(tok[5] + w_du + jwu, -1.0, 1.0))
+            wv = float(np.clip(tok[6] + w_dv + jwv, -1.0, 1.0))
+            lim = 1.0 - 2.0 * float(ncfg.wrist_margin_norm)
+            if abs(wu) <= lim and abs(wv) <= lim:
+                tok[5] = wu
+                tok[6] = wv
+            else:
+                tok[5] = 0.0
+                tok[6] = 0.0
+                tok[7] = 0.0
     else:
         tok[5] = 0.0
         tok[6] = 0.0
@@ -235,28 +269,44 @@ def _save_checkpoint(
     preprocessor: Any,
     postprocessor: Any,
     out_dir: Path,
+    *,
+    interact_meta: dict[str, Any] | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     policy.save_pretrained(out_dir)
     preprocessor.save_pretrained(out_dir, config_filename="policy_preprocessor.json")
     postprocessor.save_pretrained(out_dir, config_filename="policy_postprocessor.json")
+    if interact_meta is not None:
+        (out_dir / "interact_meta.json").write_text(
+            json.dumps(interact_meta, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Direct zero-re-encode InteractToken SmolVLA trainer.")
-    ap.add_argument("--raw-root", type=Path, required=True)
+    ap.add_argument("--raw-root", type=Path, nargs="+", required=True, help="One or more raw run root directories.")
     ap.add_argument("--base-model", type=str, required=True)
     ap.add_argument("--output-dir", type=Path, required=True)
-    ap.add_argument("--copies", type=str, default="B,C")
+    ap.add_argument(
+        "--copies",
+        type=str,
+        default="C,D",
+        help="Episode copies to train on (default 'C,D': action-step prompts across stepwise + perturbed continuous runs).",
+    )
     ap.add_argument("--max-hold-frames", type=int, default=6)
-    ap.add_argument("--steps", type=int, default=4000)
+    ap.add_argument("--steps", type=int, default=8000)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=2, help="Microbatches per optimizer step.")
     ap.add_argument("--lr", type=float, default=5e-5)
-    ap.add_argument("--state-proj-lr-mult", type=float, default=20.0, help="LR multiplier for state_proj.")
-    ap.add_argument("--scene-dropout-prob", type=float, default=0.20, help="Randomly blank scene RGB to force token obedience.")
-    ap.add_argument("--warmup-steps", type=int, default=150)
-    ap.add_argument("--pool-runs", type=int, default=20, help="Number of decoded 256x256 raw runs resident in RAM per pool.")
+    ap.add_argument("--state-proj-lr-mult", type=float, default=15.0, help="LR multiplier for state_proj.")
+    ap.add_argument("--scene-dropout-prob", type=float, default=0.15, help="Randomly blank full scene RGB to force token/fovea obedience.")
+    ap.add_argument("--no-fovea", action="store_true", help="Disable 4x target fovea crop in observation.images.camera3.")
+    ap.add_argument("--fovea-crop-px", type=int, default=160, help="Crop size (px) on 640x480 scene RGB for target fovea.")
+    ap.add_argument("--decode-width", type=int, default=640, help="Decoded frame width in RAM pool (640 preserves crisp objects & fovea).")
+    ap.add_argument("--decode-height", type=int, default=480, help="Decoded frame height in RAM pool.")
+    ap.add_argument("--warmup-steps", type=int, default=200)
+    ap.add_argument("--pool-runs", type=int, default=12, help="Number of decoded raw runs resident in RAM per pool.")
     ap.add_argument("--steps-per-pool", type=int, default=120, help="Gradient steps drawn from each RAM pool.")
     ap.add_argument("--save-freq", type=int, default=2000)
     ap.add_argument("--log-freq", type=int, default=100)
@@ -271,9 +321,15 @@ def main() -> None:
     np.random.seed(args.seed)
     rng = np.random.default_rng(args.seed)
     allowed_copies = [c.strip().upper() for c in args.copies.split(",") if c.strip()]
+    use_fovea = not bool(args.no_fovea)
+    decode_wh = (int(args.decode_width), int(args.decode_height))
+    fovea_crop_scaled = max(32, round(float(args.fovea_crop_px) * (float(decode_wh[0]) / 640.0)))
 
-    valid_runs = _find_valid_runs(args.raw_root)
-    print(f"Found {len(valid_runs)} valid rendered raw runs under {args.raw_root}", flush=True)
+    valid_runs: list[Path] = []
+    for root in args.raw_root:
+        valid_runs.extend(_find_valid_runs(root))
+    valid_runs = sorted(set(valid_runs))
+    print(f"Found {len(valid_runs)} valid rendered raw runs under {[str(p) for p in args.raw_root]}", flush=True)
     if not valid_runs:
         raise RuntimeError(f"No valid rendered runs found in {args.raw_root}")
 
@@ -301,7 +357,9 @@ def main() -> None:
     # Load pretrained SmolVLA checkpoint and expand observation.state feature to 14 dims (within max_state_dim=32).
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     policy = SmolVLAPolicy.from_pretrained(args.base_model)
-    policy.config.input_features["observation.state"].shape = (6 + INTERACT_DIM,)
+    orig_state_dim = int(policy.config.input_features["observation.state"].shape[0])
+    target_state_dim = 6 + INTERACT_DIM
+    policy.config.input_features["observation.state"].shape = (target_state_dim,)
     policy.config.freeze_vision_encoder = bool(args.freeze_vision)
     policy.config.train_expert_only = False
     policy.config.train_state_proj = True
@@ -311,16 +369,28 @@ def main() -> None:
     if args.freeze_vision:
         for p in policy.model.vlm_with_expert.get_vlm_model().vision_model.parameters():
             p.requires_grad = False
-    # Clean near-zero init on the previously unused InteractToken columns [6:14] so random
-    # stale weights do not inject wrong-sign perturbations at step 0.
-    with torch.no_grad():
-        torch.nn.init.normal_(policy.model.state_proj.weight[:, 6 : 6 + INTERACT_DIM], mean=0.0, std=0.02)
+    # Only initialize InteractToken columns [6:14] when expanding from a 6-dim base checkpoint;
+    # preserve learned weights when continuing/resuming from an existing 14-dim checkpoint.
+    if orig_state_dim < target_state_dim:
+        with torch.no_grad():
+            torch.nn.init.normal_(
+                policy.model.state_proj.weight[:, orig_state_dim:target_state_dim],
+                mean=0.0,
+                std=0.02,
+            )
     policy = policy.to(device).train()
+
+    has_cam3_slot = "observation.images.camera3" in (policy.config.input_features or {})
+    if use_fovea and not has_cam3_slot:
+        print("WARNING: base model has no observation.images.camera3 slot; disabling fovea.", flush=True)
+        use_fovea = False
 
     n_trainable = sum(p.numel() for p in policy.parameters() if p.requires_grad)
     n_total = sum(p.numel() for p in policy.parameters())
     print(
-        f"Loaded {args.base_model} on {device} | state_dim={policy.config.input_features['observation.state'].shape} | "
+        f"Loaded {args.base_model} (orig_state_dim={orig_state_dim}) on {device} | "
+        f"state_dim={policy.config.input_features['observation.state'].shape} | "
+        f"use_fovea={use_fovea} (crop={args.fovea_crop_px}px) | decode={decode_wh[0]}x{decode_wh[1]} | "
         f"trainable={n_trainable / 1e6:.1f}M / {n_total / 1e6:.1f}M (freeze_vision={args.freeze_vision})",
         flush=True,
     )
@@ -380,24 +450,37 @@ def main() -> None:
         t_dec = time.perf_counter()
         pool_recs = [records[idx] for idx in pool_indices]
         with ThreadPoolExecutor(max_workers=4) as tpool:
-            decoded_vids = list(tpool.map(_load_run_videos, pool_recs))
+            decoded_vids = list(tpool.map(_load_run_videos, [(r, decode_wh) for r in pool_recs]))
 
-        # Build flat sample index table (local_run_idx, ep_idx, frame_idx) for uniform sampling.
+        # Build flat sample index table (local_run_idx, ep_idx, frame_idx) for uniform sampling,
+        # plus one segment-consistent perception bias draw per episode in this pool pass.
         samples: list[tuple[int, int, int]] = []
+        ep_noise_table: dict[tuple[int, int], tuple[float, float, float, bool, float, float]] = {}
         for r_i, rec in enumerate(pool_recs):
             n_vid = min(len(decoded_vids[r_i][0]), len(decoded_vids[r_i][1]), len(rec["state"]))
             for e_i, ep in enumerate(rec["episodes"]):
+                ep_noise_table[(r_i, e_i)] = _sample_episode_noise(rng, ncfg)
                 hi = min(ep["end"], n_vid - 1)
                 for f_i in range(ep["start"], hi + 1):
                     samples.append((r_i, e_i, f_i))
         n_samples = len(samples)
         print(
-            f"[Pool step={step}] decoded {len(pool_recs)} runs ({n_samples} frames) in {time.perf_counter() - t_dec:.1f}s",
+            f"[Pool step={step}] decoded {len(pool_recs)} runs ({n_samples} frames @ {decode_wh[0]}x{decode_wh[1]}) "
+            f"in {time.perf_counter() - t_dec:.1f}s",
             flush=True,
         )
 
         steps_this_pool = min(args.steps_per_pool, args.steps - step)
         grad_accum = max(1, int(args.grad_accum))
+        dec_w, dec_h = decode_wh
+        use_cuda_amp = device.type == "cuda"
+        interact_meta = {
+            "interact_version": 3,
+            "use_fovea": use_fovea,
+            "fovea_crop_px": int(args.fovea_crop_px),
+            "copies": allowed_copies,
+            "decode_size": [dec_w, dec_h],
+        }
         for _ in range(steps_this_pool):
             optimizer.zero_grad(set_to_none=True)
             step_loss_val = 0.0
@@ -406,8 +489,9 @@ def main() -> None:
                 b_state = np.empty((args.batch_size, 6 + INTERACT_DIM), dtype=np.float32)
                 b_act = np.empty((args.batch_size, chunk_size, 6), dtype=np.float32)
                 b_pad = np.zeros((args.batch_size, chunk_size), dtype=bool)
-                b_scene = np.empty((args.batch_size, 240, 320, 3), dtype=np.uint8)
-                b_wrist = np.empty((args.batch_size, 240, 320, 3), dtype=np.uint8)
+                b_scene = np.empty((args.batch_size, dec_h, dec_w, 3), dtype=np.uint8)
+                b_wrist = np.empty((args.batch_size, dec_h, dec_w, 3), dtype=np.uint8)
+                b_fovea = np.empty((args.batch_size, 256, 256, 3), dtype=np.uint8) if use_fovea else None
                 b_tasks: list[str] = []
 
                 for b_i, s_idx in enumerate(chosen):
@@ -416,7 +500,12 @@ def main() -> None:
                     ep = rec["episodes"][e_i]
                     ep_end = min(ep["end"], len(rec["action"]) - 1)
 
-                    tok = _apply_dynamic_token_noise(rec["tokens"][f_i], rng, ncfg)
+                    tok = _apply_dynamic_token_noise(
+                        rec["tokens"][f_i],
+                        rng,
+                        ncfg,
+                        ep_noise=ep_noise_table[(r_i, e_i)],
+                    )
                     b_state[b_i, :6] = rec["state"][f_i]
                     b_state[b_i, 6:] = tok
 
@@ -428,14 +517,28 @@ def main() -> None:
                         b_act[b_i, avail:] = rec["action"][ep_end]
                         b_pad[b_i, avail:] = True
 
-                    if args.scene_dropout_prob > 0.0 and rng.random() < args.scene_dropout_prob:
+                    raw_scene_frame = decoded_vids[r_i][0][f_i]
+                    drop_scene = args.scene_dropout_prob > 0.0 and rng.random() < args.scene_dropout_prob
+                    if drop_scene:
                         b_scene[b_i] = 0
                     else:
-                        b_scene[b_i] = decoded_vids[r_i][0][f_i]
+                        b_scene[b_i] = raw_scene_frame
                     b_wrist[b_i] = decoded_vids[r_i][1][f_i]
+                    if b_fovea is not None:
+                        # On half of scene dropouts, also blank fovea so state_proj stays strong alone;
+                        # on the rest, keep fovea active so local visual servoing trains cleanly.
+                        if drop_scene and rng.random() < 0.5:
+                            b_fovea[b_i] = 0
+                        else:
+                            b_fovea[b_i] = crop_target_fovea(
+                                raw_scene_frame,
+                                tok,
+                                crop_px=fovea_crop_scaled,
+                                out_size=(256, 256),
+                            )
                     b_tasks.append(ep["prompt"])
 
-                raw_batch = {
+                raw_batch: dict[str, Any] = {
                     "observation.state": torch.from_numpy(b_state),
                     "action": torch.from_numpy(b_act),
                     "action_is_pad": torch.from_numpy(b_pad),
@@ -443,10 +546,14 @@ def main() -> None:
                     "observation.images.camera2": torch.from_numpy(b_wrist).permute(0, 3, 1, 2).float().div_(255.0),
                     "task": b_tasks,
                 }
+                if b_fovea is not None:
+                    raw_batch["observation.images.camera3"] = (
+                        torch.from_numpy(b_fovea).permute(0, 3, 1, 2).float().div_(255.0)
+                    )
                 batch = preprocessor(raw_batch)
                 batch["action_is_pad"] = raw_batch["action_is_pad"].to(device)
 
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_cuda_amp):
                     loss, _ = policy.forward(batch)
                     scaled_loss = loss / float(grad_accum)
                 scaled_loss.backward()
@@ -475,7 +582,13 @@ def main() -> None:
 
             if step % args.save_freq == 0 or step == args.steps:
                 ckpt_dir = args.output_dir / "checkpoints" / f"{step:06d}" / "pretrained_model"
-                _save_checkpoint(policy, preprocessor, postprocessor, ckpt_dir)
+                _save_checkpoint(
+                    policy,
+                    preprocessor,
+                    postprocessor,
+                    ckpt_dir,
+                    interact_meta=interact_meta,
+                )
                 print(f"Saved standard SmolVLA InteractToken checkpoint -> {ckpt_dir}", flush=True)
 
         del decoded_vids, samples

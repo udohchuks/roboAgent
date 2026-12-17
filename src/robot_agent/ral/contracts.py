@@ -102,6 +102,7 @@ class SkillKind(str, Enum):
     LOWER_PLACE = "lower_place"
     RELEASE = "release"
     RETREAT = "retreat"
+    HOME = "home"
 
 
 @dataclass(frozen=True)

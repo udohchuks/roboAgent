@@ -120,6 +120,8 @@ _PHASE_ALIASES: dict[str, SkillKind | None] = {
     "drop": SkillKind.RELEASE,
     "retreat": SkillKind.RETREAT,
     "back_off": SkillKind.RETREAT,
+    "home": SkillKind.HOME,
+    "go_home": SkillKind.HOME,
     "done": None,
     "complete": None,
     "finished": None,
@@ -138,6 +140,7 @@ def step_instruction_for(instruction: str, phase: SkillKind, item: str | None) -
         SkillKind.LOWER_PLACE: "Lower into the box.",
         SkillKind.RELEASE: "Open the gripper.",
         SkillKind.RETREAT: "Back off.",
+        SkillKind.HOME: "Go home.",
     }
     return f"Task: {instruction} Step: {step_map[phase]}"
 
@@ -382,40 +385,62 @@ class Molmo2ERReasoner:
         if re.search(r"\bnone\b", raw.lower()) and "<point" not in raw.lower():
             return None, raw
         pts = parse_molmo2_points(raw, w, h, camera=camera, label=item)
+        if camera == "wrist":
+            from robot_agent.ral.interact_token import is_valid_wrist_point
+
+            pts = [p for p in pts if is_valid_wrist_point(p, (w, h))]
         return (pts[0] if pts else None), raw
 
     def point_grasp_wrist_grid(
         self,
         item: str,
         wrist_rgb: np.ndarray,
+        *,
+        use_grid_overlay: bool = False,
     ) -> tuple[Point2D | None, str]:
-        """Point to ``item`` on a 0-100 coordinate-gridded wrist camera image (for retries)."""
-        from robot_agent.ral.interact_token import draw_wrist_grid
+        """Point to ``item`` in ``wrist_rgb`` with interior-margin validation.
+
+        Queries Molmo2-ER on clean RGB by default so drawn yellow grid numbers never attract
+        false clicks near the top/left border, while still parsing fallback ``(x, y)`` pairs
+        and rejecting out-of-distribution border points outside the training margin.
+        """
+        from robot_agent.ral.interact_token import draw_wrist_grid, is_valid_wrist_point
 
         h, w = wrist_rgb.shape[:2]
-        gridded = draw_wrist_grid(wrist_rgb, step=20)
-        prompt = (
-            f"This wrist camera view has a 0-100 coordinate grid (x left-to-right, y top-to-bottom). "
-            f"Point to the exact grasp center of the {item}. "
-            "Ignore the robot gripper fingers and other objects. "
-            "If the item is not visible, reply NONE."
-        )
-        raw = self._ask([gridded], prompt, max_new_tokens=96)
+        if use_grid_overlay:
+            img = draw_wrist_grid(wrist_rgb, step=20)
+            prompt = (
+                f"This wrist camera view has a 0-100 coordinate grid (x left-to-right, y top-to-bottom). "
+                f"Point to the exact grasp center of the {item}. "
+                "Ignore the robot gripper fingers and other objects. "
+                "If the item is not visible, reply NONE."
+            )
+        else:
+            img = wrist_rgb
+            prompt = (
+                f"Point to the exact grasp center of the {item} in this wrist camera view. "
+                "Ignore the robot gripper fingers and other objects. "
+                "If the item is not clearly visible inside the view, reply NONE."
+            )
+        raw = self._ask([img], prompt, max_new_tokens=96)
         if re.search(r"\bnone\b", raw.lower()) and "<point" not in raw.lower():
             return None, raw
-        pts = parse_molmo2_points(raw, w, h, camera="wrist", label=item)
+        pts = [p for p in parse_molmo2_points(raw, w, h, camera="wrist", label=item) if is_valid_wrist_point(p, (w, h))]
         if pts:
             return pts[0], raw
         # Fallback: parse plain "(x, y)" coordinates (0-1 normalized, 0-100 grid, or 0-1000).
         m_pair = re.search(r"(\d+(?:\.\d+)?)\s*[, ]\s*(\d+(?:\.\d+)?)", raw)
         if m_pair:
             rx, ry = float(m_pair.group(1)), float(m_pair.group(2))
+            cand: Point2D | None = None
             if 0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0:
-                return Point2D(u=rx * float(w), v=ry * float(h), camera="wrist", label=item), raw
-            if 0.0 <= rx <= 100.0 and 0.0 <= ry <= 100.0:
-                return Point2D(u=(rx / 100.0) * float(w), v=(ry / 100.0) * float(h), camera="wrist", label=item), raw
-            if 0.0 <= rx <= 1000.0 and 0.0 <= ry <= 1000.0:
-                return Point2D(u=(rx / 1000.0) * float(w), v=(ry / 1000.0) * float(h), camera="wrist", label=item), raw
+                cand = Point2D(u=rx * float(w), v=ry * float(h), camera="wrist", label=item)
+            elif 0.0 <= rx <= 100.0 and 0.0 <= ry <= 100.0:
+                cand = Point2D(u=(rx / 100.0) * float(w), v=(ry / 100.0) * float(h), camera="wrist", label=item)
+            elif 0.0 <= rx <= 1000.0 and 0.0 <= ry <= 1000.0:
+                cand = Point2D(u=(rx / 1000.0) * float(w), v=(ry / 1000.0) * float(h), camera="wrist", label=item)
+            if is_valid_wrist_point(cand, (w, h)):
+                return cand, raw
         return None, raw
 
     def point_place(self, item: str, scene_rgb: np.ndarray) -> tuple[Point2D | None, str]:

@@ -8,6 +8,7 @@ transitions and applies hard stop-and-hold safety only. SmolVLA drives every joi
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +25,8 @@ from robot_agent.ral.checks import (
 from robot_agent.ral.contracts import GraspState, Point2D, SkillKind
 from robot_agent.ral.interact_token import (
     InteractToken,
+    WristPatchTracker,
+    crop_target_fovea,
     draw_interact_overlay,
     estimate_2d_grasp_axis,
 )
@@ -50,7 +53,10 @@ class HarnessConfig:
     lower_place_steps: int = 55
     release_steps: int = 32
     retreat_steps: int = 42
+    home_steps: int = 48
     use_wrist_grid_pointer: bool = True
+    track_wrist_live: bool = True
+    park_home_on_retry: bool = True
 
 
 class InteractTokenHarness:
@@ -83,12 +89,15 @@ class InteractTokenHarness:
         self._obs_cache = obs_cache
 
     def _sync_obs_cache(self, obs: dict[str, Any], token: InteractToken) -> None:
+        tok_vec = token.to_vector()
         if self._obs_cache is not None:
             self._obs_cache.clear()
             self._obs_cache.update(obs)
-            self._obs_cache["interact_token"] = token.to_vector()
+            self._obs_cache["interact_token"] = tok_vec
+            if isinstance(obs.get("scene"), np.ndarray):
+                self._obs_cache["fovea"] = crop_target_fovea(obs["scene"], token)
         if hasattr(self.vla, "set_interact_token"):
-            self.vla.set_interact_token(token.to_vector(), clear_queue=False)
+            self.vla.set_interact_token(tok_vec, clear_queue=False)
 
     def _run_skill(
         self,
@@ -108,6 +117,7 @@ class InteractTokenHarness:
         stop_on_holding: bool = False,
         stop_on_open: bool = False,
         check_transit: bool = False,
+        token_updater: Callable[[dict[str, Any], InteractToken], InteractToken] | None = None,
         on_step: Any = None,
         status_fn: Any = None,
     ) -> tuple[bool, GraspState, dict[str, Any], float, int]:
@@ -144,6 +154,8 @@ class InteractTokenHarness:
             self.hal.step()
             t += self.dt
             obs = self.hal.get_observation()
+            if token_updater is not None:
+                token = token_updater(obs, token)
             if on_step is not None:
                 on_step(t)
 
@@ -183,6 +195,48 @@ class InteractTokenHarness:
                 break
 
         return settled, state, obs, t, steps_used
+
+    def _retreat_and_park_clear(
+        self,
+        *,
+        instruction: str,
+        item: str | None,
+        obs: dict[str, Any],
+        t: float,
+        frames: list[np.ndarray],
+        hud_prefix: str,
+        on_step: Any = None,
+        status_fn: Any = None,
+    ) -> tuple[dict[str, Any], float]:
+        """Lift clear via RETREAT, then optionally park at HOME so overhead scene is unoccluded."""
+        _, _, obs, t, _ = self._run_skill(
+            instruction=instruction,
+            phase=SkillKind.RETREAT,
+            item=item,
+            token=InteractToken.inactive(clearance=1.0),
+            max_steps=self.cfg.retreat_steps,
+            obs=obs,
+            t=t,
+            frames=frames,
+            hud_prefix=hud_prefix,
+            on_step=on_step,
+            status_fn=status_fn,
+        )
+        if self.cfg.park_home_on_retry:
+            _, _, obs, t, _ = self._run_skill(
+                instruction=instruction,
+                phase=SkillKind.HOME,
+                item=None,
+                token=InteractToken.inactive(clearance=1.0),
+                max_steps=self.cfg.home_steps,
+                obs=obs,
+                t=t,
+                frames=frames,
+                hud_prefix=hud_prefix,
+                on_step=on_step,
+                status_fn=status_fn,
+            )
+        return obs, t
 
     def run_episode(
         self,
@@ -229,13 +283,10 @@ class InteractTokenHarness:
             scene_pt, pt_raw = self.reasoner.point_grasp(item, obs["scene"], camera="scene", attempt=attempt)
             if scene_pt is None:
                 trace.append({"cycle": cycle, "item": item, "attempt": attempt, "event": "scene_point_none", "raw": pt_raw})
-                # Back off to clear any arm occlusion before retrying next cycle.
-                _, _, obs, t, _ = self._run_skill(
+                # Back off and park clear of camera occlusion before retrying next cycle.
+                obs, t = self._retreat_and_park_clear(
                     instruction=instruction,
-                    phase=SkillKind.RETREAT,
                     item=item,
-                    token=InteractToken.inactive(clearance=1.0),
-                    max_steps=self.cfg.retreat_steps,
                     obs=obs,
                     t=t,
                     frames=frames,
@@ -269,14 +320,24 @@ class InteractTokenHarness:
                 status_fn=status_fn,
             )
 
-            # 3. Optional wrist 0-100 grid refine before LOWER.
+            # 3. Optional wrist pointing + 30 Hz live patch tracker during LOWER.
             wrist_pt: Point2D | None = None
             wrist_raw = ""
+            wrist_tracker = WristPatchTracker()
             if self.cfg.use_wrist_grid_pointer:
-                wrist_pt, wrist_raw = self.reasoner.point_grasp_wrist_grid(item, obs["wrist"])
+                raw_wpt, wrist_raw = self.reasoner.point_grasp_wrist_grid(item, obs["wrist"])
+                wrist_pt = wrist_tracker.init(obs["wrist"], raw_wpt) if self.cfg.track_wrist_live else raw_wpt
             lower_tok = grasp_tok.with_wrist(wrist_pt, (wrist_w, wrist_h))
 
-            # 4. LOWER (100% SmolVLA).
+            def _live_wrist_updater(
+                cur_obs: dict[str, Any],
+                cur_tok: InteractToken,
+                _trk: WristPatchTracker = wrist_tracker,
+                _wsz: tuple[int, int] = (wrist_w, wrist_h),
+            ) -> InteractToken:
+                return cur_tok.with_wrist(_trk.update(cur_obs["wrist"]), _wsz)
+
+            # 4. LOWER (100% SmolVLA, live 30 Hz wrist tracking).
             low_settled, _, obs, t, low_steps = self._run_skill(
                 instruction=instruction,
                 phase=SkillKind.LOWER,
@@ -287,18 +348,19 @@ class InteractTokenHarness:
                 t=t,
                 frames=frames,
                 hud_prefix=hud,
+                token_updater=_live_wrist_updater if (self.cfg.track_wrist_live and wrist_tracker.active) else None,
                 on_step=on_step,
                 status_fn=status_fn,
             )
 
-            # 5. CLOSE (100% SmolVLA).
+            # 5. CLOSE (100% SmolVLA; wrist_visible=0.0 matching training close phase).
             grasp_attempts += 1
             self.servo.reset()
             _, close_state, obs, t, close_steps = self._run_skill(
                 instruction=instruction,
                 phase=SkillKind.CLOSE,
                 item=item,
-                token=lower_tok,
+                token=grasp_tok,
                 max_steps=self.cfg.close_steps,
                 obs=obs,
                 t=t,
@@ -351,13 +413,10 @@ class InteractTokenHarness:
             )
 
             if not holding:
-                # Back off cleanly so next cycle gets an unobstructed camera view.
-                _, _, obs, t, _ = self._run_skill(
+                # Back off and park clear so next cycle gets an unobstructed overhead camera view.
+                obs, t = self._retreat_and_park_clear(
                     instruction=instruction,
-                    phase=SkillKind.RETREAT,
                     item=item,
-                    token=InteractToken.inactive(clearance=1.0),
-                    max_steps=self.cfg.retreat_steps,
                     obs=obs,
                     t=t,
                     frames=frames,
@@ -400,12 +459,9 @@ class InteractTokenHarness:
             if not tr_ok and tr_state == GraspState.EMPTY:
                 transit_aborts += 1
                 trace.append({"cycle": cycle, "item": item, "event": "transit_abort", "steps": tr_steps})
-                _, _, obs, t, _ = self._run_skill(
+                obs, t = self._retreat_and_park_clear(
                     instruction=instruction,
-                    phase=SkillKind.RETREAT,
                     item=item,
-                    token=InteractToken.inactive(clearance=1.0),
-                    max_steps=self.cfg.retreat_steps,
                     obs=obs,
                     t=t,
                     frames=frames,

@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 ARM_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
-KINDS = ("none", "push", "wrist", "noise", "miss", "world")
+KINDS = ("none", "push", "descend_push", "wrist", "noise", "miss", "world")
 FREE_PHASES = frozenset({"approach_via", "approach", "transfer_via", "transfer", "home"})
 PUSH_PHASES = frozenset({"approach_via", "approach"})
 
@@ -41,14 +41,18 @@ class PerturbConfig:
     weights: dict[str, float] = field(
         default_factory=lambda: {
             "none": 0.10,
-            "push": 0.30,
-            "wrist": 0.15,
-            "noise": 0.20,
-            "miss": 0.15,
+            "push": 0.22,
+            "descend_push": 0.18,
+            "wrist": 0.12,
+            "noise": 0.15,
+            "miss": 0.13,
             "world": 0.10,
         }
     )
     push_m: tuple[float, float] = (0.01, 0.03)
+    descend_push_m: tuple[float, float] = (0.014, 0.028)
+    descend_ramp_s: float = 0.15
+    descend_hold_s: float = 0.18
     wrist_deg: tuple[float, float] = (5.0, 15.0)
     noise_deg: float = 1.5
     miss_m: tuple[float, float] = (0.025, 0.035)
@@ -94,6 +98,8 @@ class Perturber:
         self.world_hook: Any = None
         if kind == "push":
             self._size = self._rng.uniform(*self.cfg.push_m)
+        elif kind == "descend_push":
+            self._size = self._rng.uniform(*self.cfg.descend_push_m)
         elif kind == "wrist":
             self._size = self._rng.uniform(*self.cfg.wrist_deg)
         elif kind == "miss":
@@ -115,6 +121,9 @@ class Perturber:
         if self._start is None or tick < self._start:
             return False
         since = tick - self._start
+        if self.kind == "descend_push":
+            d_win = self._ticks(self.cfg.descend_ramp_s) + self._ticks(self.cfg.descend_hold_s)
+            return since < d_win and phase == "descend"
         window = self._ticks(self.cfg.ramp_s) + self._ticks(self.cfg.hold_s)
         if self.kind == "push":
             return since < window and phase in PUSH_PHASES
@@ -143,15 +152,20 @@ class Perturber:
         executed = dict(action)
         mask = True
 
-        if self.kind in ("push", "wrist", "miss") and self._start is None:
+        if self.kind in ("push", "descend_push", "wrist", "miss") and self._start is None:
             trigger_phase = "approach" if self.kind == "push" else "descend"
             if phase == trigger_phase and retry == 0 and obj is not None:
                 self._target = obj
-                # A push lands mid-approach, near the object; the others at the descend start.
-                delay = self._rng.uniform(0.3, 0.6) if self.kind == "push" else self.cfg.start_delay_s
-                self._start = tick + self._ticks(delay)
+                # A push lands mid-approach; descend_push starts immediately so it clears before close.
+                if self.kind == "push":
+                    delay = self._rng.uniform(0.3, 0.6)
+                elif self.kind == "descend_push":
+                    delay = 0.0
+                else:
+                    delay = self.cfg.start_delay_s
+                self._start = tick + (0 if delay <= 0.0 else self._ticks(delay))
                 self._retry_at_start = retry
-                if self.kind in ("push", "miss"):
+                if self.kind in ("push", "descend_push", "miss"):
                     self._pan_deg = self._sign * self._pan_offset_deg(self._size, reach_m)
 
         if self.kind == "miss" and self._start is not None and tick >= self._start and not self._decided:
@@ -164,7 +178,8 @@ class Perturber:
                 self._release = tick
 
         on = self._target_on(tick, phase, obj, retry)
-        step = 1.0 / self._ticks(self.cfg.ramp_s)
+        ramp_s = self.cfg.descend_ramp_s if self.kind == "descend_push" else self.cfg.ramp_s
+        step = 1.0 / self._ticks(ramp_s)
         self._level = min(1.0, self._level + step) if on else max(0.0, self._level - step)
         if self._level > 0.0:
             self._active_ticks += 1
@@ -177,7 +192,7 @@ class Perturber:
             self._masked_ticks += 1
 
         e = self._level
-        if self.kind in ("push", "miss"):
+        if self.kind in ("push", "descend_push", "miss"):
             executed["shoulder_pan.pos"] += self._pan_deg * e
         elif self.kind == "wrist":
             executed["wrist_roll.pos"] += self._sign * self._size * e

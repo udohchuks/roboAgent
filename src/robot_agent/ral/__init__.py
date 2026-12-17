@@ -30,16 +30,20 @@ from robot_agent.ral.depth import (
 )
 from robot_agent.ral.harness import HarnessConfig, InteractTokenHarness
 from robot_agent.ral.interact_token import (
+    DEFAULT_WRIST_MARGIN_NORM,
     INTERACT_DIM,
     INTERACT_FIELD_NAMES,
     STATE_WITH_INTERACT_NAMES,
     InteractToken,
     TokenNoiseConfig,
+    WristPatchTracker,
     axis_angle_to_double_vec,
     compute_training_interact_tokens,
+    crop_target_fovea,
     draw_interact_overlay,
     draw_wrist_grid,
     estimate_2d_grasp_axis,
+    is_valid_wrist_point,
     project_world_to_pixel,
 )
 from robot_agent.ral.reasoner import (
@@ -71,6 +75,7 @@ from robot_agent.ral.world_state import (
 )
 
 __all__ = [
+    "DEFAULT_WRIST_MARGIN_NORM",
     "INTERACT_DIM",
     "INTERACT_FIELD_NAMES",
     "STATE_WITH_INTERACT_NAMES",
@@ -100,6 +105,7 @@ __all__ = [
     "SupervisorDecision",
     "TokenNoiseConfig",
     "WorldState",
+    "WristPatchTracker",
     "anchor_depth_at_point",
     "anchor_depth_to_table_plane",
     "apply_asymmetric_jaw_offset",
@@ -113,6 +119,7 @@ __all__ = [
     "close_ramp_schedule",
     "compute_steering_alpha",
     "compute_training_interact_tokens",
+    "crop_target_fovea",
     "depth_to_world_xyz",
     "draw_debug_frame",
     "draw_interact_overlay",
@@ -121,6 +128,7 @@ __all__ = [
     "estimate_local_grasp_pose",
     "estimate_local_grasp_yaw",
     "fk_from_action",
+    "is_valid_wrist_point",
     "lift_point_to_3d",
     "parse_instruction_items",
     "parse_molmo2_points",

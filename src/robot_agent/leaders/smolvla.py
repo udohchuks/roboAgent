@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import time
 from collections import deque
 from collections.abc import Callable
@@ -30,6 +31,8 @@ class SmolVLAConfig:
     max_joint_step_deg: float = 12.0
     compile_model: bool = False
     n_action_steps: int | None = None
+    use_fovea: bool | None = None
+    fovea_crop_px: int = 160
 
 
 def load_smolvla_config(path: str | Path | None = None) -> SmolVLAConfig:
@@ -47,7 +50,34 @@ def load_smolvla_config(path: str | Path | None = None) -> SmolVLAConfig:
         max_joint_step_deg=float(raw.get("max_joint_step_deg", 12.0)),
         compile_model=bool(raw.get("compile_model", False)),
         n_action_steps=(None if raw.get("n_action_steps") is None else int(raw["n_action_steps"])),
+        use_fovea=(None if raw.get("use_fovea") is None else bool(raw["use_fovea"])),
+        fovea_crop_px=int(raw.get("fovea_crop_px", 160)),
     )
+
+
+def _load_interact_meta(model_id: str) -> dict[str, Any]:
+    """Load optional ``interact_meta.json`` sidecar from a local path or HF Hub repo."""
+    local_meta = Path(model_id) / "interact_meta.json"
+    if local_meta.is_file():
+        try:
+            data = json.loads(local_meta.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+    if Path(model_id).exists():
+        return {}
+    try:
+        from huggingface_hub import hf_hub_download
+        from huggingface_hub.utils import HfHubHTTPError, HFValidationError
+
+        try:
+            cached = Path(hf_hub_download(repo_id=model_id, filename="interact_meta.json"))
+        except (HfHubHTTPError, HFValidationError, OSError):
+            return {}
+        data = json.loads(cached.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (ImportError, OSError, ValueError):
+        return {}
 
 
 def smolvla_available() -> bool:
@@ -159,6 +189,11 @@ class SmolVLALeader:
         self._last_inference_ms: float = 0.0
         self._interact_token: np.ndarray | None = None
         self._expected_state_dim: int = len(JOINT_NAMES)
+        self._use_fovea: bool = bool(self.cfg.use_fovea) if self.cfg.use_fovea is not None else ("fovea" in self.cfg.camera_order)
+        self._fovea_crop_px: int = int(self.cfg.fovea_crop_px)
+        self._camera_order: tuple[str, ...] = self.cfg.camera_order
+        if self._use_fovea and "fovea" not in self._camera_order:
+            self._camera_order = (*self._camera_order, "fovea")
 
         if policy_override is not None:
             self._policy = policy_override
@@ -211,6 +246,13 @@ class SmolVLALeader:
         state_feat = (policy.config.input_features or {}).get("observation.state")
         if state_feat is not None and getattr(state_feat, "shape", None):
             self._expected_state_dim = int(state_feat.shape[0])
+        if self.cfg.use_fovea is None:
+            meta = _load_interact_meta(self.cfg.model_id)
+            if meta.get("use_fovea"):
+                self._use_fovea = True
+                self._fovea_crop_px = int(meta.get("fovea_crop_px", self._fovea_crop_px))
+        if self._use_fovea and "fovea" not in self._camera_order:
+            self._camera_order = (*self._camera_order, "fovea")
         self._n_action_steps = self.cfg.n_action_steps if self.cfg.n_action_steps is not None else getattr(policy.config, "n_action_steps", None)
 
     @property
@@ -281,6 +323,11 @@ class SmolVLALeader:
         """Expected length of ``observation.state`` for the loaded policy."""
         return self._expected_state_dim
 
+    @property
+    def use_fovea(self) -> bool:
+        """Whether 4x target-centered fovea crops are fed to the policy's third camera slot."""
+        return self._use_fovea
+
     def set_interact_token(self, token: np.ndarray | None, *, clear_queue: bool = False) -> None:
         """Set the continuous InteractToken vector appended to ``observation.state``."""
         if token is None:
@@ -312,8 +359,23 @@ class SmolVLALeader:
                 tok_arr = np.zeros(extra_dim, dtype=np.float32)
             state_vec = np.concatenate([joint_vec, tok_arr], axis=0)
         else:
+            tok_arr = None
             state_vec = joint_vec
-        cam_map = map_cameras_to_policy_keys(obs, self._image_keys, self.cfg.camera_order)
+
+        obs_for_cams = obs
+        if self._use_fovea and "fovea" not in obs and isinstance(obs.get("scene"), np.ndarray):
+            from robot_agent.ral.interact_token import INTERACT_DIM, crop_target_fovea
+
+            fovea_tok = (
+                tok_arr
+                if (tok_arr is not None and tok_arr.size >= 5)
+                else np.zeros(INTERACT_DIM, dtype=np.float32)
+            )
+            obs_for_cams = dict(obs)
+            obs_for_cams["fovea"] = crop_target_fovea(
+                obs["scene"], fovea_tok, crop_px=self._fovea_crop_px
+            )
+        cam_map = map_cameras_to_policy_keys(obs_for_cams, self._image_keys, self._camera_order)
 
         if not self._use_torch:
             batch: dict[str, Any] = {

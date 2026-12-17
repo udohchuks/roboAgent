@@ -45,9 +45,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--perturb",
-        choices=("auto", "none", "push", "wrist", "noise", "miss", "world"),
+        choices=("auto", "none", "push", "descend_push", "wrist", "noise", "miss", "world"),
         default="auto",
         help="Perturbation kind; 'auto' picks one per seed (stepwise runs are never perturbed).",
+    )
+    parser.add_argument(
+        "--wide-gripper",
+        action="store_true",
+        help="Prefer wider jaw aperture (~8.5-10.5 cm) when obstacle-free, falling back near neighbors.",
     )
     parser.add_argument("--hold-s", type=float, default=1.0, help="Stepwise hold at each boundary (s).")
     parser.add_argument("--max-seconds", type=float, default=90.0, help="Teacher-time cap per episode (s).")
@@ -75,6 +80,7 @@ def _record_run(
     max_seconds: float,
     run_dir: Path,
     render: bool,
+    wide_gripper: bool = False,
 ) -> dict[str, Any]:
     """Physics pass (headless), then render pass if the teacher succeeded.
 
@@ -117,6 +123,8 @@ def _record_run(
         teacher_cfg=teacher_cfg,
         gripper_range=follower.gripper_range,
         on_phase=_on_phase,
+        wide_open_margin_m=(0.032 if wide_gripper else None),
+        wide_min_open_cmd=(38.0 if wide_gripper else None),
     )
     hold_s_score = packing.load_packing_config().hold_s
     scorer = packing.PackingScorer(episode, catalog=catalog, hold_s=hold_s_score)
@@ -286,6 +294,7 @@ def collect_raw_cli(argv: list[str] | None = None) -> int:
             max_seconds=args.max_seconds,
             run_dir=run_dir,
             render=not args.no_render,
+            wide_gripper=bool(args.wide_gripper),
         )
         summary["run_dir"] = run_dir.name if summary["success"] else None
         runs.append(summary)

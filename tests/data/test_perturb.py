@@ -80,3 +80,13 @@ def test_none_and_world_never_change_actions() -> None:
     for kind in ("none", "world"):
         _, out = _run(kind, ["approach"] * 10 + ["descend"] * 10)
         assert all(ex == CLEAN and m for ex, m in out)
+
+
+def test_descend_push_ramps_smoothly_in_descend_and_clears_before_close() -> None:
+    phases = ["approach"] * 15 + ["descend"] * 25 + ["close"] * 15
+    _, out = _run("descend_push", phases)
+    pan = [ex["shoulder_pan.pos"] for ex, _ in out]
+    assert all(v == 0.0 for v in pan[:15])
+    assert max(abs(v) for v in pan[15:40]) > 1.0
+    assert pan[-1] == 0.0
+    assert all(mask for _, mask in out)

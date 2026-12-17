@@ -24,7 +24,7 @@ from pathlib import Path
 from robot_agent.data.instructions import InstructionMenu
 from robot_agent.data.raw_record import RawRun
 
-COPY_LEVEL = {"A": "task", "B": "object", "C": "action"}
+COPY_LEVEL = {"A": "task", "B": "object", "C": "action", "D": "action"}
 
 
 @dataclass(frozen=True)
@@ -58,14 +58,28 @@ def _segments(keys: list[object | None]) -> list[tuple[int, int, object]]:
     return out
 
 
-def plan_run(run: RawRun, menu: InstructionMenu, min_frames: int = 8) -> list[TrainingEpisode]:
-    """Cut one raw run into training episodes for its copies."""
+def plan_run(
+    run: RawRun,
+    menu: InstructionMenu,
+    min_frames: int = 8,
+    *,
+    include_continuous_actions: bool = False,
+) -> list[TrainingEpisode]:
+    """Cut one raw run into training episodes for its copies.
+
+    When ``include_continuous_actions`` is True, continuous runs also emit Copy ``D``:
+    per-action-step episodes using the exact same ``action_steps`` prompts as Copy ``C``,
+    unlocking perturbed DART recovery runs for action-step training without cross-phase bleed.
+    """
     task = str(run.meta["instruction"])
     mode = str(run.meta.get("mode", "continuous"))
     seed = int(run.meta["seed"])
     mask = run.frames["train_mask"].astype(bool)
     n = len(mask)
-    copies = ("A", "B") if mode == "continuous" else ("C",)
+    if mode == "continuous":
+        copies: tuple[str, ...] = ("A", "B", "D") if include_continuous_actions else ("A", "B")
+    else:
+        copies = ("C",)
 
     episodes: list[TrainingEpisode] = []
     for copy in copies:

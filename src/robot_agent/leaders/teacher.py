@@ -426,6 +426,8 @@ class PrivilegedTeacher:
         gripper_range: tuple[float, float] = (-0.17453, 1.74533),
         on_phase: Callable[[float, str, str], None] | None = None,
         only_objects: list[str] | None = None,
+        wide_open_margin_m: float | None = None,
+        wide_min_open_cmd: float | None = None,
     ) -> None:
         self.scene_cfg = scene_cfg
         self.episode = episode
@@ -435,6 +437,8 @@ class PrivilegedTeacher:
         self.cfg = load_teacher_config() if teacher_cfg is None else teacher_cfg
         self._gripper_range = gripper_range
         self._on_phase = on_phase
+        self._wide_open_margin_m = wide_open_margin_m
+        self._wide_min_open_cmd = wide_min_open_cmd
 
         if isinstance(episode.targets, list):
             target_map = {name: "box" for name in episode.targets}
@@ -773,16 +777,35 @@ class PrivilegedTeacher:
         self._current_obj, self._current_container = nxt
         self._plan_approach(t)
 
-    def _grasp_target_xy(self, obj_xy: tuple[float, float], yaw: float, width_m: float) -> tuple[float, float]:
-        fixed_clearance = min(
-            self.cfg.gripper.fixed_jaw_clearance_m,
-            0.5 * self.cfg.motion.gripper_open_margin_m,
-        )
+    def _grasp_target_xy(
+        self,
+        obj_xy: tuple[float, float],
+        yaw: float,
+        width_m: float,
+        *,
+        fixed_clearance_override: float | None = None,
+    ) -> tuple[float, float]:
+        if fixed_clearance_override is not None:
+            fixed_clearance = float(fixed_clearance_override)
+        else:
+            fixed_clearance = min(
+                self.cfg.gripper.fixed_jaw_clearance_m,
+                0.5 * self.cfg.motion.gripper_open_margin_m,
+            )
         offset = self.cfg.gripper.fixed_jaw_offset_m - (0.5 * width_m + fixed_clearance)
         return (
             obj_xy[0] + offset * math.cos(yaw),
             obj_xy[1] + offset * math.sin(yaw),
         )
+
+    def _effective_fixed_clearance(self, width_m: float, gripper_cmd: float | None) -> float | None:
+        """Center the object symmetrically between open jaws when wide-gripper mode is active."""
+        if self._wide_open_margin_m is None or gripper_cmd is None:
+            return None
+        span = self.cfg.gripper.jaw_max_m - self.cfg.gripper.jaw_min_m
+        opening_m = self.cfg.gripper.jaw_min_m + (float(gripper_cmd) / 100.0) * span
+        margin_m = max(0.0, opening_m - float(width_m))
+        return min(0.015, 0.5 * margin_m)
 
     def _solve_grasp_pose(
         self,
@@ -802,6 +825,7 @@ class PrivilegedTeacher:
         q_home = self._arm_q_rad(self.scene_cfg.home_pose)
         candidates = (yaw, yaw + math.pi) if allow_flip else (yaw,)
         gcmd = self._open_cmd if gripper_cmd is None else gripper_cmd
+        fixed_clr = self._effective_fixed_clearance(width_m, gcmd)
         ignore = {ignore_obj} if ignore_obj else set()
         self._sync_col_data()
 
@@ -812,7 +836,9 @@ class PrivilegedTeacher:
 
         best: tuple[tuple[Any, ...], IKResult, float, float] | None = None
         for cand_yaw in candidates:
-            tx, ty = self._grasp_target_xy(obj_xy, cand_yaw, width_m)
+            tx, ty = self._grasp_target_xy(
+                obj_xy, cand_yaw, width_m, fixed_clearance_override=fixed_clr
+            )
             for seed in (q_start, q_home):
                 res = self.ik.solve(
                     (tx, ty, z),
@@ -895,75 +921,108 @@ class PrivilegedTeacher:
 
         best_pair = None
         for cand_yaw, cand_w in yaw_width_pairs:
-            open_cmd = _gripper_cmd_for_width(
+            tight_cmd = _gripper_cmd_for_width(
                 cand_w,
                 self.cfg.motion.gripper_open_margin_m,
                 self.cfg.gripper,
                 self.cfg.motion.gripper_min_open_cmd,
             )
-            grasp_res, pref_yaw, g_pen = self._solve_grasp_pose(
-                (float(obj_pos[0]), float(obj_pos[1])),
-                grasp_z,
-                cand_yaw,
-                cand_w,
-                allow_flip=True,
-                ignore_obj=obj,
-                gripper_cmd=open_cmd,
-            )
-            grasp_usable = grasp_res.ok or (
-                grasp_res.pos_err_m <= grasp_air_err and grasp_res.tilt_deg <= self.cfg.ik.max_tilt_deg
-            )
-            allow_flip = not (grasp_usable and g_pen <= pen_tol)
-            app_res, chosen_yaw, a_pen = self._solve_grasp_pose(
-                (float(obj_pos[0]), float(obj_pos[1])),
-                table_z + approach_h,
-                pref_yaw,
-                cand_w,
-                allow_flip=allow_flip,
-                ignore_obj=None,
-                gripper_cmd=open_cmd,
-            )
-            if not app_res.ok or a_pen > pen_tol or (is_tall and self.ik.site_z_for(app_res.q) < min_tall_site_z):
-                fb_res, fb_yaw, fb_pen = self._solve_grasp_pose(
+            open_cmds: list[float] = [tight_cmd]
+            if self._wide_open_margin_m is not None:
+                wide_cmd = _gripper_cmd_for_width(
+                    cand_w,
+                    float(self._wide_open_margin_m),
+                    self.cfg.gripper,
+                    float(
+                        self.cfg.motion.gripper_min_open_cmd
+                        if self._wide_min_open_cmd is None
+                        else self._wide_min_open_cmd
+                    ),
+                )
+                if wide_cmd > tight_cmd + 0.5:
+                    # Prefer wide jaw aperture when obstacle-free; fall back to tight near neighbors.
+                    open_cmds = [wide_cmd, tight_cmd]
+
+            for open_cmd in open_cmds:
+                grasp_res, pref_yaw, g_pen = self._solve_grasp_pose(
                     (float(obj_pos[0]), float(obj_pos[1])),
-                    table_z + fallback_h,
+                    grasp_z,
+                    cand_yaw,
+                    cand_w,
+                    allow_flip=True,
+                    ignore_obj=obj,
+                    gripper_cmd=open_cmd,
+                )
+                grasp_usable = grasp_res.ok or (
+                    grasp_res.pos_err_m <= grasp_air_err and grasp_res.tilt_deg <= self.cfg.ik.max_tilt_deg
+                )
+                allow_flip = not (grasp_usable and g_pen <= pen_tol)
+                app_res, chosen_yaw, a_pen = self._solve_grasp_pose(
+                    (float(obj_pos[0]), float(obj_pos[1])),
+                    table_z + approach_h,
                     pref_yaw,
                     cand_w,
                     allow_flip=allow_flip,
                     ignore_obj=None,
                     gripper_cmd=open_cmd,
                 )
-                if is_tall and (not app_res.ok or self.ik.site_z_for(app_res.q) < min_tall_site_z):
-                    for h_tall in (approach_h, fallback_h):
-                        t_res, t_yaw, t_pen = self._solve_grasp_pose(
-                            (float(obj_pos[0]), float(obj_pos[1])),
-                            table_z + h_tall,
-                            pref_yaw,
-                            cand_w,
-                            allow_flip=True,
-                            ignore_obj=None,
-                            gripper_cmd=open_cmd,
-                            tilt_cost_override=self.cfg.ik.tall_approach_tilt_cost,
-                            max_tilt_override=self.cfg.ik.tall_approach_tilt_deg,
-                        )
-                        if t_res.ok and self.ik.site_z_for(t_res.q) >= min_tall_site_z:
-                            app_res, chosen_yaw, a_pen = t_res, t_yaw, t_pen
-                            break
-                elif (fb_res.ok and fb_pen < a_pen) or (
-                    not app_res.ok and fb_res.pos_err_m < app_res.pos_err_m
-                ):
-                    app_res, chosen_yaw, a_pen = fb_res, fb_yaw, fb_pen
+                if not app_res.ok or a_pen > pen_tol or (is_tall and self.ik.site_z_for(app_res.q) < min_tall_site_z):
+                    fb_res, fb_yaw, fb_pen = self._solve_grasp_pose(
+                        (float(obj_pos[0]), float(obj_pos[1])),
+                        table_z + fallback_h,
+                        pref_yaw,
+                        cand_w,
+                        allow_flip=allow_flip,
+                        ignore_obj=None,
+                        gripper_cmd=open_cmd,
+                    )
+                    if is_tall and (not app_res.ok or self.ik.site_z_for(app_res.q) < min_tall_site_z):
+                        for h_tall in (approach_h, fallback_h):
+                            t_res, t_yaw, t_pen = self._solve_grasp_pose(
+                                (float(obj_pos[0]), float(obj_pos[1])),
+                                table_z + h_tall,
+                                pref_yaw,
+                                cand_w,
+                                allow_flip=True,
+                                ignore_obj=None,
+                                gripper_cmd=open_cmd,
+                                tilt_cost_override=self.cfg.ik.tall_approach_tilt_cost,
+                                max_tilt_override=self.cfg.ik.tall_approach_tilt_deg,
+                            )
+                            if t_res.ok and self.ik.site_z_for(t_res.q) >= min_tall_site_z:
+                                app_res, chosen_yaw, a_pen = t_res, t_yaw, t_pen
+                                break
+                    elif (fb_res.ok and fb_pen < a_pen) or (
+                        not app_res.ok and fb_res.pos_err_m < app_res.pos_err_m
+                    ):
+                        app_res, chosen_yaw, a_pen = fb_res, fb_yaw, fb_pen
 
-            app_usable = app_res.ok or app_res.pos_err_m <= grasp_air_err
-            score = (
-                0 if (grasp_usable and app_usable) else 1,
-                0 if max(g_pen, a_pen) <= pen_tol else 1,
-                round(g_pen + a_pen, 4),
-                app_res.pos_err_m,
-            )
-            if best_pair is None or score < best_pair[0]:
-                best_pair = (score, cand_w, open_cmd, app_res, chosen_yaw)
-            if grasp_res.ok and app_res.ok and max(g_pen, a_pen) <= fast_pen:
+                app_usable = app_res.ok or app_res.pos_err_m <= grasp_air_err
+                desc_pen = 0.0
+                if open_cmd > tight_cmd + 0.5 and grasp_usable and app_usable:
+                    desc_pen = self._path_env_collision(
+                        self._pose_from_arm_q(app_res.q, open_cmd),
+                        self._pose_from_arm_q(grasp_res.q, open_cmd),
+                        ignore_bodies={obj},
+                    )
+                worst_pen = max(g_pen, a_pen, desc_pen)
+                score = (
+                    0 if (grasp_usable and app_usable) else 1,
+                    0 if worst_pen <= pen_tol else 1,
+                    round(g_pen + a_pen + desc_pen, 4),
+                    -round(open_cmd, 1) if self._wide_open_margin_m is not None else 0.0,
+                    app_res.pos_err_m,
+                )
+                if best_pair is None or score < best_pair[0]:
+                    best_pair = (score, cand_w, open_cmd, app_res, chosen_yaw)
+                if grasp_res.ok and app_res.ok and worst_pen <= fast_pen:
+                    break
+            if (
+                best_pair is not None
+                and best_pair[0][0] == 0
+                and best_pair[0][1] == 0
+                and best_pair[0][2] <= fast_pen
+            ):
                 break
 
         assert best_pair is not None

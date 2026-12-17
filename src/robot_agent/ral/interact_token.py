@@ -36,7 +36,9 @@ PLACE_PHASES: frozenset[str] = frozenset({"transfer_via", "transfer", "lower", "
 HIGH_CLEARANCE_PHASES: frozenset[str] = frozenset(
     {"lift", "transfer_via", "transfer", "lower", "release", "retreat", "back_off", "home"}
 )
-WRIST_ACTIVE_PHASES: frozenset[str] = frozenset({"approach", "descend", "close", "lower"})
+# Only activate wrist_uv during tabletop grasp descent (matching runtime SkillKind.LOWER 1-to-1).
+WRIST_ACTIVE_PHASES: frozenset[str] = frozenset({"descend"})
+DEFAULT_WRIST_MARGIN_NORM: float = 0.06
 
 
 @dataclass(frozen=True)
@@ -205,16 +207,22 @@ def estimate_2d_grasp_axis(
         # Very low contrast patch: fall back to a modest fixed threshold.
         fg = (dist > 10.0).astype(np.uint8) * 255
 
+    # Mask out outer corners so neighboring objects or arm links near crop edges cannot merge
+    # with the clicked target component.
+    yy, xx = np.ogrid[: crop.shape[0], : crop.shape[1]]
+    lx = int(np.clip(cx - x0, 0, crop.shape[1] - 1))
+    ly = int(np.clip(cy - y0, 0, crop.shape[0] - 1))
+    rad_lim = 0.45 * float(min(crop.shape[0], crop.shape[1]))
+    fg = np.where((xx - lx) ** 2 + (yy - ly) ** 2 <= rad_lim * rad_lim, fg, np.uint8(0))
+
     kernel = np.ones((3, 3), dtype=np.uint8)
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, kernel)
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, kernel)
 
-    n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    n_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(fg, connectivity=8)
     if n_labels <= 1:
         return (1.0, 0.0)
 
-    lx = int(np.clip(cx - x0, 0, crop.shape[1] - 1))
-    ly = int(np.clip(cy - y0, 0, crop.shape[0] - 1))
     lbl = int(labels[ly, lx])
     if lbl == 0:
         # Search a tiny 9x9 window around the clicked pixel if the click grazed an edge.
@@ -226,7 +234,13 @@ def estimate_2d_grasp_axis(
         lbl = int(vals[int(np.argmax(counts))])
 
     area = int(stats[lbl, cv2.CC_STAT_AREA])
-    if area < 25 or area > int(0.75 * crop.shape[0] * crop.shape[1]):
+    cc_x, cc_y = float(centroids[lbl, 0]), float(centroids[lbl, 1])
+    max_cc_shift = 0.28 * float(min(crop.shape[0], crop.shape[1]))
+    if (
+        area < 25
+        or area > int(0.75 * crop.shape[0] * crop.shape[1])
+        or math.hypot(cc_x - float(lx), cc_y - float(ly)) > max_cc_shift
+    ):
         return (1.0, 0.0)
 
     ys, xs = np.nonzero(labels == lbl)
@@ -245,6 +259,181 @@ def estimate_2d_grasp_axis(
     minor = evecs[:, 0]
     theta_2d = math.atan2(float(minor[1]), float(minor[0]))
     return axis_angle_to_double_vec(theta_2d)
+
+
+def is_valid_wrist_point(
+    pt: Point2D | None,
+    wrist_size: tuple[int, int] = (640, 480),
+    *,
+    margin_norm: float = DEFAULT_WRIST_MARGIN_NORM,
+) -> bool:
+    """Return True if ``pt`` lies safely inside the interior margin matching training tokens."""
+    if pt is None:
+        return False
+    w, h = float(max(1, wrist_size[0])), float(max(1, wrist_size[1]))
+    m = float(np.clip(margin_norm, 0.0, 0.45))
+    return (m * w <= float(pt.u) <= (1.0 - m) * w) and (m * h <= float(pt.v) <= (1.0 - m) * h)
+
+
+class WristPatchTracker:
+    """Pure-2D 30 Hz wrist target tracker using normalized template correlation (<0.2 ms/tick).
+
+    Eliminates train/eval mismatch where a frozen pre-descent ``wrist_uv`` caused SmolVLA to
+    keep steering sideways after moving. Automatically drops ``wrist_visible -> 0`` when the
+    target leaves the interior margin or correlation drops (e.g. jaw occlusion).
+    """
+
+    def __init__(
+        self,
+        *,
+        patch_half_px: int = 16,
+        search_half_px: int = 44,
+        min_corr: float = 0.55,
+        ema_alpha: float = 0.08,
+        margin_norm: float = DEFAULT_WRIST_MARGIN_NORM,
+    ) -> None:
+        self.patch_half_px = max(6, int(patch_half_px))
+        self.search_half_px = max(self.patch_half_px + 8, int(search_half_px))
+        self.min_corr = float(min_corr)
+        self.ema_alpha = float(ema_alpha)
+        self.margin_norm = float(margin_norm)
+        self._template: np.ndarray | None = None
+        self._u: float = 0.0
+        self._v: float = 0.0
+        self._label: str = ""
+        self._active: bool = False
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def reset(self) -> None:
+        self._template = None
+        self._active = False
+
+    def init(self, wrist_rgb: np.ndarray, pt: Point2D | None) -> Point2D | None:
+        """Initialize tracking around ``pt`` if it lies inside the valid wrist interior."""
+        h, w = wrist_rgb.shape[:2]
+        if not is_valid_wrist_point(pt, (w, h), margin_norm=self.margin_norm):
+            self.reset()
+            return None
+        assert pt is not None
+        ph = self.patch_half_px
+        cx = int(np.clip(round(float(pt.u)), ph, w - 1 - ph))
+        cy = int(np.clip(round(float(pt.v)), ph, h - 1 - ph))
+        gray = cv2.cvtColor(np.asarray(wrist_rgb, dtype=np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
+        patch = gray[cy - ph : cy + ph + 1, cx - ph : cx + ph + 1]
+        if patch.shape != (2 * ph + 1, 2 * ph + 1) or float(patch.std()) < 2.0:
+            self.reset()
+            return None
+        self._template = patch.copy()
+        self._u = float(cx)
+        self._v = float(cy)
+        self._label = pt.label
+        self._active = True
+        return Point2D(u=self._u, v=self._v, camera="wrist", label=self._label)
+
+    def update(self, wrist_rgb: np.ndarray) -> Point2D | None:
+        """Track the target patch in the latest ``wrist_rgb`` frame, or return None if lost."""
+        if not self._active or self._template is None:
+            return None
+        h, w = wrist_rgb.shape[:2]
+        ph = self.patch_half_px
+        sh = self.search_half_px
+        cx = round(self._u)
+        cy = round(self._v)
+        x0 = max(0, cx - sh)
+        x1 = min(w, cx + sh + 1)
+        y0 = max(0, cy - sh)
+        y1 = min(h, cy + sh + 1)
+        if (x1 - x0) < 2 * ph + 3 or (y1 - y0) < 2 * ph + 3:
+            self.reset()
+            return None
+
+        gray = cv2.cvtColor(np.asarray(wrist_rgb, dtype=np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
+        roi = gray[y0:y1, x0:x1]
+        res = cv2.matchTemplate(roi, self._template, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if not math.isfinite(float(max_val)) or float(max_val) < self.min_corr:
+            self.reset()
+            return None
+
+        new_u = float(x0 + max_loc[0] + ph)
+        new_v = float(y0 + max_loc[1] + ph)
+        cand = Point2D(u=new_u, v=new_v, camera="wrist", label=self._label)
+        if not is_valid_wrist_point(cand, (w, h), margin_norm=self.margin_norm):
+            self.reset()
+            return None
+
+        self._u = new_u
+        self._v = new_v
+        if float(max_val) >= 0.78 and self.ema_alpha > 0.0:
+            ux = int(np.clip(round(new_u), ph, w - 1 - ph))
+            uy = int(np.clip(round(new_v), ph, h - 1 - ph))
+            fresh = gray[uy - ph : uy + ph + 1, ux - ph : ux + ph + 1]
+            if fresh.shape == self._template.shape:
+                self._template = (1.0 - self.ema_alpha) * self._template + self.ema_alpha * fresh
+        return cand
+
+
+def crop_target_fovea(
+    scene_rgb: np.ndarray,
+    token: InteractToken | np.ndarray,
+    *,
+    crop_px: int = 160,
+    out_size: tuple[int, int] = (256, 256),
+    draw_reticle: bool = True,
+) -> np.ndarray:
+    """Build a 4x target-centered fovea RGB image for ``observation.images.camera3``.
+
+    Centers ``(scene_u, scene_v)`` at the exact middle of a zero-padded ``crop_px x crop_px``
+    window from ``scene_rgb`` so SmolVLA sees both the target object and its own approaching
+    gripper jaws at ~2 mm/px resolution (zero depth, zero IK, zero camera calibration).
+    """
+    out_w, out_h = int(out_size[0]), int(out_size[1])
+    if isinstance(token, InteractToken):
+        su, sv, g_cos, g_sin, clr = (
+            token.scene_u,
+            token.scene_v,
+            token.grasp_cos,
+            token.grasp_sin,
+            token.clearance,
+        )
+    else:
+        arr = np.asarray(token, dtype=np.float32).reshape(-1)
+        su, sv = float(arr[0]), float(arr[1])
+        g_cos, g_sin = float(arr[2]), float(arr[3])
+        clr = float(arr[4])
+
+    if abs(su) <= 1e-4 and abs(sv) <= 1e-4:
+        return np.zeros((out_h, out_w, 3), dtype=np.uint8)
+
+    img = np.asarray(scene_rgb, dtype=np.uint8)
+    h, w = img.shape[:2]
+    half = max(16, int(crop_px) // 2)
+    cx = int(np.clip(round((su + 1.0) * 0.5 * float(w)), 0, w - 1))
+    cy = int(np.clip(round((sv + 1.0) * 0.5 * float(h)), 0, h - 1))
+
+    padded = cv2.copyMakeBorder(img, half, half, half, half, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+    # In padded coordinates, original (cx, cy) sits at (cx + half, cy + half).
+    patch = padded[cy : cy + 2 * half, cx : cx + 2 * half]
+    fovea = cv2.resize(patch, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+
+    if draw_reticle:
+        mx, my = out_w // 2, out_h // 2
+        ring_color = (0, 220, 255) if clr >= 0.5 else (60, 255, 100)
+        # Hollow outer ring leaves central object pixels 100% unobstructed.
+        cv2.circle(fovea, (mx, my), 20, ring_color, 1, cv2.LINE_AA)
+        if abs(g_cos) > 1e-3 or abs(g_sin) > 1e-3:
+            theta = 0.5 * math.atan2(g_sin, g_cos)
+            ct, st = math.cos(theta), math.sin(theta)
+            for sign in (-1.0, 1.0):
+                x_in = round(mx + sign * 21.0 * ct)
+                y_in = round(my + sign * 21.0 * st)
+                x_out = round(mx + sign * 32.0 * ct)
+                y_out = round(my + sign * 32.0 * st)
+                cv2.line(fovea, (x_in, y_in), (x_out, y_out), (255, 180, 40), 2, cv2.LINE_AA)
+    return fovea
 
 
 def draw_wrist_grid(wrist_rgb: np.ndarray, *, step: int = 20) -> np.ndarray:
@@ -360,20 +549,31 @@ def compute_training_interact_tokens(
     # Pre-identify container index (fallback drop spot if an item has no release frame).
     box_idx = next((idx for idx, name in enumerate(run.items) if catalog.is_container(name)), -1)
 
-    # First lightweight pass: locate exact release EE XYZ per object for accurate drop targets.
+    # First lightweight pass:
+    # 1. Anchor each grasp attempt (oid, retry) to the resting tabletop object pose so scene_uv
+    #    does not drift across the overhead image when the object rises in Z during lift.
+    # 2. Locate exact release EE XYZ per object for accurate container drop targets.
+    retries = run.frames["retry"]
+    grasp_anchor_by_attempt: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
     release_xyz_by_obj: dict[int, np.ndarray] = {}
     for i in range(n_frames):
         oid = int(obj_ids[i])
-        if oid < 0 or oid in release_xyz_by_obj:
+        if oid < 0:
             continue
-        if run.phase_at(i) == "release":
+        ph_i = run.phase_at(i)
+        att_key = (oid, int(retries[i]))
+        if att_key not in grasp_anchor_by_attempt and ph_i in ("approach_via", "approach", "descend", "close"):
+            grasp_anchor_by_attempt[att_key] = (
+                np.asarray(item_pos[i, oid], dtype=np.float64).copy(),
+                np.asarray(item_quat[i, oid], dtype=np.float64).copy(),
+            )
+        if oid not in release_xyz_by_obj and ph_i == "release":
             mujoco.mj_setState(model, data, sim_states[i], SIM_STATE_SPEC)
             mujoco.mj_kinematics(model, data)
             release_xyz_by_obj[oid] = np.array(data.site_xpos[site_id], dtype=np.float64)
 
     # Pre-sample segment-consistent perception bias whenever (obj_id, retry, is_place) changes.
     out = np.zeros((n_frames, INTERACT_DIM), dtype=np.float32)
-    retries = run.frames["retry"]
     seg_key: tuple[int, int, bool] | None = None
     seg_scene_du = 0.0
     seg_scene_dv = 0.0
@@ -411,13 +611,18 @@ def compute_training_interact_tokens(
             seg_wrist_dv = float(gen.normal(0.0, ncfg.wrist_noise_px)) if ncfg.wrist_noise_px > 0.0 else 0.0
 
         if is_grasp:
-            target_xyz = np.asarray(item_pos[i, oid], dtype=np.float64)
+            anchor_pos, anchor_quat = grasp_anchor_by_attempt.get(
+                (oid, int(retries[i])),
+                (np.asarray(item_pos[i, oid], dtype=np.float64), np.asarray(item_quat[i, oid], dtype=np.float64)),
+            )
+            scene_target_xyz = anchor_pos
+            wrist_target_xyz = np.asarray(item_pos[i, oid], dtype=np.float64)
             obj_name = run.items[oid]
             spec = catalog.objects[obj_name]
-            finger_yaw, _ = _grasp_yaw_and_width(spec, item_quat[i, oid])
-            p0_u, p0_v, ok0 = project_world_to_pixel(target_xyz, scam)
+            finger_yaw, _ = _grasp_yaw_and_width(spec, anchor_quat)
+            p0_u, p0_v, ok0 = project_world_to_pixel(scene_target_xyz, scam)
             d_world = np.array([math.cos(finger_yaw), math.sin(finger_yaw), 0.0], dtype=np.float64)
-            p1_u, p1_v, ok1 = project_world_to_pixel(target_xyz + 0.03 * d_world, scam)
+            p1_u, p1_v, ok1 = project_world_to_pixel(scene_target_xyz + 0.03 * d_world, scam)
             if ok0 and ok1 and (abs(p1_u - p0_u) + abs(p1_v - p0_v)) > 1e-3:
                 theta_2d = math.atan2(p1_v - p0_v, p1_u - p0_u) + seg_axis_dtheta
                 g_cos, g_sin = axis_angle_to_double_vec(theta_2d)
@@ -425,13 +630,14 @@ def compute_training_interact_tokens(
                 g_cos, g_sin = (1.0, 0.0)
         else:
             if oid in release_xyz_by_obj:
-                target_xyz = release_xyz_by_obj[oid]
+                scene_target_xyz = release_xyz_by_obj[oid]
             elif box_idx >= 0:
-                target_xyz = np.asarray(item_pos[i, box_idx], dtype=np.float64) + np.array([0.0, 0.0, 0.03])
+                scene_target_xyz = np.asarray(item_pos[i, box_idx], dtype=np.float64) + np.array([0.0, 0.0, 0.03])
             else:
                 out[i] = InteractToken.inactive(clearance=clearance).to_vector()
                 continue
-            p0_u, p0_v, ok0 = project_world_to_pixel(target_xyz, scam)
+            wrist_target_xyz = scene_target_xyz
+            p0_u, p0_v, ok0 = project_world_to_pixel(scene_target_xyz, scam)
             g_cos, g_sin = (1.0, 0.0)  # canonical box-aligned orientation for safe wall clearance
 
         if not ok0:
@@ -449,12 +655,14 @@ def compute_training_interact_tokens(
             mujoco.mj_kinematics(model, data)
             mujoco.mj_camlight(model, data)
             wcam = CameraModel.from_mujoco(model, data, wrist_cam, w, h)
-            wu, wv, wok = project_world_to_pixel(target_xyz, wcam)
+            wu, wv, wok = project_world_to_pixel(wrist_target_xyz, wcam)
             margin = float(ncfg.wrist_margin_norm)
             if wok and (margin * w <= wu <= (1.0 - margin) * w) and (margin * h <= wv <= (1.0 - margin) * h):
                 wu_n = float(np.clip(wu + seg_wrist_du, 0.0, float(w - 1)))
                 wv_n = float(np.clip(wv + seg_wrist_dv, 0.0, float(h - 1)))
-                wrist_pt = Point2D(u=wu_n, v=wv_n, camera="wrist")
+                cand_w = Point2D(u=wu_n, v=wv_n, camera="wrist")
+                if is_valid_wrist_point(cand_w, (w, h), margin_norm=margin):
+                    wrist_pt = cand_w
 
         tok = InteractToken.from_pixels(
             Point2D(u=su, v=sv, camera="scene"),

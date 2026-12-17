@@ -114,7 +114,7 @@ def export_cli(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--copies",
         default="A,B,C",
-        help="Comma-separated copy letters to include (e.g. 'B,C' to skip full-run Copy A).",
+        help="Comma-separated copy letters to include (e.g. 'C,D' for action steps across stepwise + continuous runs).",
     )
     parser.add_argument(
         "--max-hold-frames",
@@ -139,10 +139,11 @@ def export_cli(argv: list[str] | None = None) -> int:
     if not runs:
         print("No raw runs found.", file=sys.stderr)
         return 1
+    inc_cont_act = "D" in allowed_copies
     episodes = [
         ep
         for run in runs
-        for ep in plan_run(run, menu, args.min_frames)
+        for ep in plan_run(run, menu, args.min_frames, include_continuous_actions=inc_cont_act)
         if ep.copy in allowed_copies
     ]
     if args.max_hold_frames > 0:

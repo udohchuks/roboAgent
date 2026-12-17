@@ -88,3 +88,15 @@ def test_hold_check_flags_a_step_without_hold() -> None:
 def test_split_check() -> None:
     assert checks.check_split([_run(["approach"] * 10, seed=1000)], "train")["passed"]
     assert not checks.check_split([_run(["approach"] * 10, seed=510)], "train")["passed"]
+
+
+def test_continuous_run_emits_copy_d_action_steps_when_enabled() -> None:
+    phases = ["approach"] * 16 + ["descend"] * 12 + ["close"] * 10 + ["home"] * 10
+    eps = plan_run(_run(phases, mode="continuous"), load_menu(), min_frames=8, include_continuous_actions=True)
+    d_eps = [(e.copy, e.start, e.end, e.step) for e in eps if e.copy == "D"]
+    assert d_eps == [
+        ("D", 0, 15, "Move above the plum."),
+        ("D", 16, 27, "Lower to the plum."),
+        ("D", 28, 37, "Close the gripper."),
+        ("D", 38, 47, "Go home."),
+    ]

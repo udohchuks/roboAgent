@@ -49,7 +49,7 @@ class HarnessConfig:
     max_attempts_per_item: int = 3
     max_total_cycles: int = 12
     approach_steps: int = 85
-    lower_steps: int = 65
+    lower_steps: int = 70
     close_steps: int = 42
     lift_steps: int = 45
     transfer_steps: int = 125
@@ -305,7 +305,10 @@ class InteractTokenHarness:
             if not remaining:
                 break
 
-            item, plan_raw = self.reasoner.plan_next(instruction, obs["scene"], remaining, packed)
+            if len(remaining) == 1:
+                item, plan_raw = remaining[0], "single_remaining"
+            else:
+                item, plan_raw = self.reasoner.plan_next(instruction, obs["scene"], remaining, packed)
             if item is None:
                 trace.append({"cycle": cycle, "event": "plan_done", "raw": plan_raw})
                 break
@@ -344,8 +347,8 @@ class InteractTokenHarness:
 
             grasp_axis = estimate_2d_grasp_axis(obs["scene"], scene_pt.u, scene_pt.v)
             if self.cfg.diversify_retry_axis and attempt >= 2:
-                # Avoid repeating an obstructed jaw angle on retry (+40 deg on try 2, -45 deg on try 3).
-                rot_deg = 40.0 if attempt == 2 else -45.0
+                # Avoid repeating an obstructed jaw angle on retry (+15 deg on try 2, -15 deg on try 3).
+                rot_deg = 15.0 if attempt == 2 else -15.0
                 grasp_axis = self._rotate_grasp_axis(grasp_axis, rot_deg)
             grasp_tok = InteractToken.from_pixels(
                 scene_pt,
@@ -419,6 +422,7 @@ class InteractTokenHarness:
                 item=item,
                 token=lower_tok,
                 max_steps=self.cfg.lower_steps,
+                min_settle_ticks=48,
                 obs=obs,
                 t=t,
                 frames=frames,

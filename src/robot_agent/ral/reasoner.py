@@ -381,7 +381,7 @@ class Molmo2ERReasoner:
                 f"{retry_note}. Ignore the robot arm and anything already inside the container. "
                 "If it is not visible outside the container, reply NONE."
             )
-        raw = self._ask([rgb], prompt, max_new_tokens=96)
+        raw = self._ask([rgb], prompt, max_new_tokens=48)
         if re.search(r"\bnone\b", raw.lower()) and "<point" not in raw.lower():
             return None, raw
         pts = parse_molmo2_points(raw, w, h, camera=camera, label=item)
@@ -422,7 +422,7 @@ class Molmo2ERReasoner:
                 "Ignore the robot gripper fingers and other objects. "
                 "If the item is not clearly visible inside the view, reply NONE."
             )
-        raw = self._ask([img], prompt, max_new_tokens=96)
+        raw = self._ask([img], prompt, max_new_tokens=48)
         if re.search(r"\bnone\b", raw.lower()) and "<point" not in raw.lower():
             return None, raw
         pts = [p for p in parse_molmo2_points(raw, w, h, camera="wrist", label=item) if is_valid_wrist_point(p, (w, h))]
@@ -450,7 +450,7 @@ class Molmo2ERReasoner:
             f"Point to an empty open spot inside the open container where the {item} "
             "can be placed cleanly without hitting the walls or other items."
         )
-        raw = self._ask([scene_rgb], prompt, max_new_tokens=96)
+        raw = self._ask([scene_rgb], prompt, max_new_tokens=48)
         pts = parse_molmo2_points(raw, w, h, camera="scene", label="place_interior")
         if not pts:
             return None, raw

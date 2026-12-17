@@ -332,6 +332,13 @@ class SmolVLALeader:
         """Dynamically adjust executed chunk horizon (Adaptive Action Chunking, zero overhead)."""
         self._n_action_steps = None if steps is None else max(1, int(steps))
 
+    def set_use_fovea(self, enabled: bool) -> None:
+        """Dynamically toggle 4x target-centered camera3 fovea for zero-reload ablations."""
+        self._use_fovea = bool(enabled)
+        base_cams = tuple(c for c in self._camera_order if c != "fovea")
+        self._camera_order = (*base_cams, "fovea") if self._use_fovea else base_cams
+        self.reset()
+
     def set_interact_token(self, token: np.ndarray | None, *, clear_queue: bool = False) -> None:
         """Set the continuous InteractToken vector appended to ``observation.state``."""
         if token is None:

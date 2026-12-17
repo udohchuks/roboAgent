@@ -66,7 +66,8 @@ uv run python scripts/train_interact_direct.py \
     --scene-dropout-prob 0.15 \
     --decode-width 640 \
     --decode-height 480 \
-    --pool-runs 12
+    --pool-runs 3 \
+    --steps-per-pool 100
 
 STEP_PAD="$(printf '%06d' "$STEPS")"
 CKPT_DIR="$OUT_TRAIN/checkpoints/${STEP_PAD}/pretrained_model"

@@ -301,6 +301,7 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--state-proj-lr-mult", type=float, default=15.0, help="LR multiplier for state_proj.")
     ap.add_argument("--scene-dropout-prob", type=float, default=0.15, help="Randomly blank full scene RGB to force token/fovea obedience.")
+    ap.add_argument("--fovea-dropout-prob", type=float, default=0.30, help="Independently blank camera3 fovea so vision encoder also learns direct scene+wrist perception.")
     ap.add_argument("--no-fovea", action="store_true", help="Disable 4x target fovea crop in observation.images.camera3.")
     ap.add_argument("--fovea-crop-px", type=int, default=160, help="Crop size (px) on 640x480 scene RGB for target fovea.")
     ap.add_argument("--decode-width", type=int, default=640, help="Decoded frame width in RAM pool (640 preserves crisp objects & fovea).")
@@ -525,9 +526,10 @@ def main() -> None:
                         b_scene[b_i] = raw_scene_frame
                     b_wrist[b_i] = decoded_vids[r_i][1][f_i]
                     if b_fovea is not None:
-                        # On half of scene dropouts, also blank fovea so state_proj stays strong alone;
-                        # on the rest, keep fovea active so local visual servoing trains cleanly.
-                        if drop_scene and rng.random() < 0.5:
+                        # Drop fovea independently (default 30%) so SmolVLA learns direct visual
+                        # perception in raw scene+wrist AND works both with and without camera3.
+                        drop_fovea = args.fovea_dropout_prob > 0.0 and rng.random() < args.fovea_dropout_prob
+                        if drop_fovea or (drop_scene and rng.random() < 0.5):
                             b_fovea[b_i] = 0
                         else:
                             b_fovea[b_i] = crop_target_fovea(

@@ -7,6 +7,7 @@ transitions and applies hard stop-and-hold safety only. SmolVLA drives every joi
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -21,11 +22,13 @@ from robot_agent.ral.checks import (
     check_box_margin,
     check_ee_settled,
     check_servo_grasp,
+    check_wrist_centered,
 )
 from robot_agent.ral.contracts import GraspState, Point2D, SkillKind
 from robot_agent.ral.interact_token import (
     InteractToken,
     WristPatchTracker,
+    axis_angle_to_double_vec,
     crop_target_fovea,
     draw_interact_overlay,
     estimate_2d_grasp_axis,
@@ -54,9 +57,18 @@ class HarnessConfig:
     release_steps: int = 32
     retreat_steps: int = 42
     home_steps: int = 48
+    micro_approach_steps: int = 28
     use_wrist_grid_pointer: bool = True
     track_wrist_live: bool = True
     park_home_on_retry: bool = True
+    # Zero-overhead / net-faster harness reliability upgrades:
+    adaptive_chunk_horizon: bool = True
+    coarse_chunk_steps: int = 14         # smooth, 40% fewer VLM calls during transport/approach
+    fine_chunk_steps: int = 4            # tight 133ms closed-loop visual feedback during LOWER
+    close_chunk_steps: int = 8           # responsive clamping during CLOSE/RELEASE
+    pre_descent_wrist_gate: bool = True  # micro-recenter if wrist sees target far off-center
+    diversify_retry_axis: bool = True    # rotate grasp axis & defer cluttered items on retry
+    carry_boundary_blend_ticks: int = 4  # smooth exponential transition across carry boundaries
 
 
 class InteractTokenHarness:
@@ -94,10 +106,25 @@ class InteractTokenHarness:
             self._obs_cache.clear()
             self._obs_cache.update(obs)
             self._obs_cache["interact_token"] = tok_vec
-            if isinstance(obs.get("scene"), np.ndarray):
+            use_fov = getattr(self.vla, "use_fovea", True)
+            if use_fov and isinstance(obs.get("scene"), np.ndarray):
                 self._obs_cache["fovea"] = crop_target_fovea(obs["scene"], token)
         if hasattr(self.vla, "set_interact_token"):
             self.vla.set_interact_token(tok_vec, clear_queue=False)
+
+    def _chunk_steps_for_phase(self, phase: SkillKind) -> int | None:
+        if not self.cfg.adaptive_chunk_horizon:
+            return None
+        if phase == SkillKind.LOWER:
+            return self.cfg.fine_chunk_steps
+        if phase in (SkillKind.CLOSE, SkillKind.RELEASE, SkillKind.LOWER_PLACE):
+            return self.cfg.close_chunk_steps
+        return self.cfg.coarse_chunk_steps
+
+    @staticmethod
+    def _rotate_grasp_axis(axis: tuple[float, float], delta_deg: float) -> tuple[float, float]:
+        theta = 0.5 * math.atan2(float(axis[1]), float(axis[0])) + math.radians(float(delta_deg))
+        return axis_angle_to_double_vec(theta)
 
     def _run_skill(
         self,
@@ -122,6 +149,9 @@ class InteractTokenHarness:
         status_fn: Any = None,
     ) -> tuple[bool, GraspState, dict[str, Any], float, int]:
         """Run one SmolVLA skill with zero external joint steering (alpha=0.0)."""
+        chunk_steps = self._chunk_steps_for_phase(phase)
+        if chunk_steps is not None and hasattr(self.vla, "set_n_action_steps"):
+            self.vla.set_n_action_steps(chunk_steps)
         prompt = step_instruction_for(instruction, phase, item)
         self.vla.set_instruction(prompt, t=t)
         self.vla.reset()
@@ -132,12 +162,22 @@ class InteractTokenHarness:
         state = self.servo.state
         settled = False
         steps_used = 0
+        blend_ticks = self.cfg.carry_boundary_blend_ticks if smooth_carry else 0
+        entry_lr = self.hal.joint_observation() if blend_ticks > 0 else None
 
         for step_i in range(max_steps):
             steps_used = step_i + 1
             self._sync_obs_cache(obs, token)
             vla_act = self.vla.get_action(t)
             cur_lr = self.hal.joint_observation()
+            if entry_lr is not None and step_i < blend_ticks:
+                # Smooth exponential ramp across carry skill boundaries (prevents mid-air slip).
+                beta = float(step_i + 1) / float(blend_ticks + 1)
+                blended = dict(vla_act)
+                for k, v in vla_act.items():
+                    if k != "gripper.pos" and k in entry_lr:
+                        blended[k] = float((1.0 - beta) * entry_lr[k] + beta * float(v))
+                vla_act = blended
 
             verdict = apply_safety_hold(
                 self.kernel,
@@ -269,6 +309,12 @@ class InteractTokenHarness:
             if item is None:
                 trace.append({"cycle": cycle, "event": "plan_done", "raw": plan_raw})
                 break
+            # Counterfactual clutter deferral: if the chosen item just failed while another
+            # easier candidate has fewer attempts, pack the easier neighbor first to clear clutter.
+            if self.cfg.diversify_retry_axis and len(remaining) > 1:
+                min_att = min(attempts_by_item.get(c, 0) for c in remaining)
+                if attempts_by_item.get(item, 0) > min_att:
+                    item = next(c for c in remaining if attempts_by_item.get(c, 0) == min_att)
 
             attempt = attempts_by_item.get(item, 0) + 1
             attempts_by_item[item] = attempt
@@ -297,6 +343,10 @@ class InteractTokenHarness:
                 continue
 
             grasp_axis = estimate_2d_grasp_axis(obs["scene"], scene_pt.u, scene_pt.v)
+            if self.cfg.diversify_retry_axis and attempt >= 2:
+                # Avoid repeating an obstructed jaw angle on retry (+40 deg on try 2, -45 deg on try 3).
+                rot_deg = 40.0 if attempt == 2 else -45.0
+                grasp_axis = self._rotate_grasp_axis(grasp_axis, rot_deg)
             grasp_tok = InteractToken.from_pixels(
                 scene_pt,
                 (scene_w, scene_h),
@@ -320,12 +370,37 @@ class InteractTokenHarness:
                 status_fn=status_fn,
             )
 
-            # 3. Optional wrist pointing + 30 Hz live patch tracker during LOWER.
+            # 3. Optional wrist pointing + pre-descent centering gate + 30 Hz live patch tracker.
             wrist_pt: Point2D | None = None
             wrist_raw = ""
             wrist_tracker = WristPatchTracker()
             if self.cfg.use_wrist_grid_pointer:
                 raw_wpt, wrist_raw = self.reasoner.point_grasp_wrist_grid(item, obs["wrist"])
+                # Note: do NOT pass wrist_uv here because training only sets wrist_visible=1
+                # during descend (LOWER), never during APPROACH. Passing wrist_visible=0 while
+                # re-running a short closed-loop micro-approach lets SmolVLA finish converging.
+                if (
+                    self.cfg.pre_descent_wrist_gate
+                    and raw_wpt is not None
+                    and not app_settled
+                    and not check_wrist_centered(raw_wpt, (wrist_w, wrist_h), thresholds=self.thresholds)
+                ):
+                    _, _, obs, t, extra_app = self._run_skill(
+                        instruction=instruction,
+                        phase=SkillKind.APPROACH,
+                        item=item,
+                        token=grasp_tok,
+                        max_steps=self.cfg.micro_approach_steps,
+                        min_settle_ticks=12,
+                        obs=obs,
+                        t=t,
+                        frames=frames,
+                        hud_prefix=f"{hud} [recenter]",
+                        on_step=on_step,
+                        status_fn=status_fn,
+                    )
+                    app_steps += extra_app
+                    raw_wpt, wrist_raw = self.reasoner.point_grasp_wrist_grid(item, obs["wrist"])
                 wrist_pt = wrist_tracker.init(obs["wrist"], raw_wpt) if self.cfg.track_wrist_live else raw_wpt
             lower_tok = grasp_tok.with_wrist(wrist_pt, (wrist_w, wrist_h))
 

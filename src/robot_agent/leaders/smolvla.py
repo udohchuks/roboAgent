@@ -328,6 +328,10 @@ class SmolVLALeader:
         """Whether 4x target-centered fovea crops are fed to the policy's third camera slot."""
         return self._use_fovea
 
+    def set_n_action_steps(self, steps: int | None) -> None:
+        """Dynamically adjust executed chunk horizon (Adaptive Action Chunking, zero overhead)."""
+        self._n_action_steps = None if steps is None else max(1, int(steps))
+
     def set_interact_token(self, token: np.ndarray | None, *, clear_queue: bool = False) -> None:
         """Set the continuous InteractToken vector appended to ``observation.state``."""
         if token is None:

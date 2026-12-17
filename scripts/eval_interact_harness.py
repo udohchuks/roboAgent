@@ -63,7 +63,9 @@ def main() -> None:
     ap.add_argument("--smolvla", type=str, required=True, help="Path or HF ID for InteractToken SmolVLA.")
     ap.add_argument("--molmo", type=str, default="allenai/Molmo2-ER")
     ap.add_argument("--n-action-steps", type=int, default=10)
-    ap.add_argument("--no-wrist-grid", action="store_true", help="Disable wrist 0-100 grid refinement.")
+    ap.add_argument("--no-wrist-grid", action="store_true", help="Disable wrist camera pointing refinement.")
+    ap.add_argument("--no-fovea", action="store_true", help="Ablation: disable camera3 fovea (run 2-cam scene+wrist only).")
+    ap.add_argument("--no-adaptive-harness", action="store_true", help="Ablation: disable AAC, pre-descent gate, retry deferral, and carry blend.")
     ap.add_argument("--video-seeds", type=str, default="", help="Comma-separated seeds to save MP4s for (empty = all unless --no-video).")
     ap.add_argument("--no-video", action="store_true")
     args = ap.parse_args()
@@ -73,7 +75,14 @@ def main() -> None:
     scene_cfg, catalog, pack_cfg = load_scene_config(), load_catalog(), load_packing_config()
     dt = 1.0 / float(scene_cfg.control.rate_hz)
     reasoner = Molmo2ERReasoner(model_id=args.molmo)
-    harness_cfg = HarnessConfig(use_wrist_grid_pointer=not args.no_wrist_grid)
+    smart = not bool(args.no_adaptive_harness)
+    harness_cfg = HarnessConfig(
+        use_wrist_grid_pointer=not args.no_wrist_grid,
+        adaptive_chunk_horizon=smart,
+        pre_descent_wrist_gate=smart,
+        diversify_retry_axis=smart,
+        carry_boundary_blend_ticks=(4 if smart else 0),
+    )
 
     obs_cache: dict[str, Any] = {}
     vla = SmolVLALeader(
@@ -83,6 +92,7 @@ def main() -> None:
             model_id=args.smolvla,
             n_action_steps=args.n_action_steps,
             max_joint_step_deg=0.0,
+            use_fovea=(False if args.no_fovea else None),
         ),
     )
 

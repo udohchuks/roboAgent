@@ -210,9 +210,10 @@ def main() -> None:
                 HarnessConfig(
                     use_wrist_grid_pointer=True,
                     adaptive_chunk_horizon=True,
-                    pre_descent_wrist_gate=True,
+                    pre_descent_wrist_gate=False,
                     diversify_retry_axis=True,
                     carry_boundary_blend_ticks=4,
+                    latch_gripper=True,
                 ),
             ),
             (
@@ -224,6 +225,7 @@ def main() -> None:
                     pre_descent_wrist_gate=False,
                     diversify_retry_axis=False,
                     carry_boundary_blend_ticks=0,
+                    latch_gripper=False,
                 ),
             ),
             (
@@ -232,9 +234,10 @@ def main() -> None:
                 HarnessConfig(
                     use_wrist_grid_pointer=False,
                     adaptive_chunk_horizon=True,
-                    pre_descent_wrist_gate=True,
+                    pre_descent_wrist_gate=False,
                     diversify_retry_axis=True,
                     carry_boundary_blend_ticks=4,
+                    latch_gripper=True,
                 ),
             ),
         ]
@@ -262,9 +265,10 @@ def main() -> None:
     harness_cfg = HarnessConfig(
         use_wrist_grid_pointer=not args.no_wrist_grid,
         adaptive_chunk_horizon=smart,
-        pre_descent_wrist_gate=smart,
+        pre_descent_wrist_gate=False,
         diversify_retry_axis=smart,
         carry_boundary_blend_ticks=(4 if smart else 0),
+        latch_gripper=smart,
     )
     _run_eval_pass(
         seeds=seeds,

@@ -39,7 +39,16 @@ from robot_agent.ral.reasoner import (
     step_instruction_for,
 )
 from robot_agent.ral.runtime import EpisodeResult, SimHAL
-from robot_agent.ral.safety import SafetyConfig, SafetyKernel, ServoGraspGate
+from robot_agent.ral.safety import SafetyConfig, SafetyKernel, ServoGraspGate, close_ramp_schedule
+
+DEFAULT_HOME_POSE_LR: dict[str, float] = {
+    "shoulder_pan.pos": 0.0,
+    "shoulder_lift.pos": -50.0,
+    "elbow_flex.pos": 35.0,
+    "wrist_flex.pos": 75.0,
+    "wrist_roll.pos": -90.0,
+    "gripper.pos": 50.0,
+}
 
 
 @dataclass(frozen=True)
@@ -66,9 +75,12 @@ class HarnessConfig:
     coarse_chunk_steps: int = 14         # smooth, 40% fewer VLM calls during transport/approach
     fine_chunk_steps: int = 4            # tight 133ms closed-loop visual feedback during LOWER
     close_chunk_steps: int = 8           # responsive clamping during CLOSE/RELEASE
-    pre_descent_wrist_gate: bool = True  # micro-recenter if wrist sees target far off-center
+    pre_descent_wrist_gate: bool = False # micro-recenter disabled (double reset destabilizes approach)
     diversify_retry_axis: bool = True    # rotate grasp axis & defer cluttered items on retry
     carry_boundary_blend_ticks: int = 4  # smooth exponential transition across carry boundaries
+    latch_gripper: bool = True           # binary 1-DOF servo latch during close/carry/release
+    wrist_max_detect_norm: float = 0.72  # reject outer-edge wrist distractor clicks (>5 sigma)
+    wrist_clamp_norm: float = 0.34       # keep wrist_uv within 2.4-sigma training support
 
 
 class InteractTokenHarness:
@@ -126,6 +138,35 @@ class InteractTokenHarness:
         theta = 0.5 * math.atan2(float(axis[1]), float(axis[0])) + math.radians(float(delta_deg))
         return axis_angle_to_double_vec(theta)
 
+    def _sanitize_wrist_token(
+        self,
+        base_tok: InteractToken,
+        wrist_pt: Point2D | None,
+        wrist_size: tuple[int, int],
+    ) -> InteractToken:
+        """Keep live wrist detections inside training distribution and reject outer distractors."""
+        if wrist_pt is None:
+            return base_tok.with_wrist(None, wrist_size)
+        ww, wh = float(max(1, wrist_size[0])), float(max(1, wrist_size[1]))
+        wu = 2.0 * (float(wrist_pt.u) / ww) - 1.0
+        wv = 2.0 * (float(wrist_pt.v) / wh) - 1.0
+        if self.cfg.latch_gripper:
+            if abs(wu) > self.cfg.wrist_max_detect_norm or abs(wv) > self.cfg.wrist_max_detect_norm:
+                return base_tok.with_wrist(None, wrist_size)
+            wu = float(np.clip(wu, -self.cfg.wrist_clamp_norm, self.cfg.wrist_clamp_norm))
+            wv = float(np.clip(wv, -self.cfg.wrist_clamp_norm, self.cfg.wrist_clamp_norm))
+            return InteractToken(
+                scene_u=base_tok.scene_u,
+                scene_v=base_tok.scene_v,
+                grasp_cos=base_tok.grasp_cos,
+                grasp_sin=base_tok.grasp_sin,
+                clearance=base_tok.clearance,
+                wrist_u=wu,
+                wrist_v=wv,
+                wrist_visible=1.0,
+            )
+        return base_tok.with_wrist(wrist_pt, wrist_size)
+
     def _run_skill(
         self,
         *,
@@ -164,6 +205,15 @@ class InteractTokenHarness:
         steps_used = 0
         blend_ticks = self.cfg.carry_boundary_blend_ticks if smooth_carry else 0
         entry_lr = self.hal.joint_observation() if blend_ticks > 0 else None
+        close_sched = (
+            close_ramp_schedule(
+                open_cmd=max(20.0, float(self.hal.joint_observation().get("gripper.pos", 50.0))),
+                ramp_steps=14,
+                hold_steps=max(16, max_steps - 14),
+            )
+            if self.cfg.latch_gripper and phase == SkillKind.CLOSE
+            else None
+        )
 
         for step_i in range(max_steps):
             steps_used = step_i + 1
@@ -179,11 +229,23 @@ class InteractTokenHarness:
                         blended[k] = float((1.0 - beta) * entry_lr[k] + beta * float(v))
                 vla_act = blended
 
+            grip_cmd: float | None = None
+            if self.cfg.latch_gripper:
+                if phase in (SkillKind.APPROACH, SkillKind.LOWER):
+                    grip_cmd = max(float(vla_act.get("gripper.pos", 50.0)), 42.0)
+                elif phase == SkillKind.CLOSE and close_sched is not None:
+                    grip_cmd = float(close_sched[min(step_i, len(close_sched) - 1)])
+                elif smooth_carry:
+                    grip_cmd = 0.0
+                elif phase == SkillKind.RELEASE:
+                    grip_cmd = max(float(vla_act.get("gripper.pos", 75.0)), 72.0)
+
             verdict = apply_safety_hold(
                 self.kernel,
                 vla_act,
                 cur_lr,
                 smooth_carry=smooth_carry,
+                grip_cmd=grip_cmd,
                 model=self.hal.model,
                 data_scratch=self._data_scratch,
                 site_id=self.hal.site_id,
@@ -236,6 +298,61 @@ class InteractTokenHarness:
 
         return settled, state, obs, t, steps_used
 
+    def _park_home_pose(
+        self,
+        *,
+        instruction: str,
+        obs: dict[str, Any],
+        t: float,
+        frames: list[np.ndarray],
+        hud_prefix: str,
+        on_step: Any = None,
+        status_fn: Any = None,
+    ) -> tuple[dict[str, Any], float]:
+        """Deterministically park back to calibrated ``home_pose`` so scene camera stays unoccluded."""
+        home_lr = dict(
+            getattr(getattr(getattr(self.hal, "follower", None), "cfg", None), "home_pose", None)
+            or DEFAULT_HOME_POSE_LR
+        )
+        home_tok = InteractToken.inactive(clearance=1.0)
+        self.vla.set_instruction(step_instruction_for(instruction, SkillKind.HOME, None), t=t)
+        self.vla.reset()
+        if hasattr(self.vla, "set_interact_token"):
+            self.vla.set_interact_token(home_tok.to_vector(), clear_queue=True)
+        for step_i in range(self.cfg.home_steps):
+            self._sync_obs_cache(obs, home_tok)
+            cur_lr = self.hal.joint_observation()
+            verdict = apply_safety_hold(
+                self.kernel,
+                home_lr,
+                cur_lr,
+                smooth_carry=False,
+                grip_cmd=float(home_lr.get("gripper.pos", 50.0)),
+                model=self.hal.model,
+                data_scratch=self._data_scratch,
+                site_id=self.hal.site_id,
+                gripper_range=self.hal.gripper_range,
+                table_z=self.hal.table_z,
+            )
+            self.hal.send_action(verdict.action)
+            self.hal.step()
+            t += self.dt
+            obs = self.hal.get_observation()
+            if on_step is not None:
+                on_step(t)
+            if self.record_frames and (step_i % 2 == 0 or step_i == self.cfg.home_steps - 1):
+                hud = [
+                    f"{hud_prefix} | HOME | alpha=0.00 | park",
+                    "token: inactive clr=1",
+                ]
+                if status_fn is not None:
+                    hud.append(str(status_fn(t)))
+                frames.append(draw_interact_overlay(obs["scene"], obs["wrist"], home_tok, hud_lines=hud))
+            after_lr = self.hal.joint_observation()
+            if max(abs(float(after_lr[k]) - float(home_lr[k])) for k in home_lr if k in after_lr) <= 1.5:
+                break
+        return obs, t
+
     def _retreat_and_park_clear(
         self,
         *,
@@ -263,19 +380,30 @@ class InteractTokenHarness:
             status_fn=status_fn,
         )
         if self.cfg.park_home_on_retry:
-            _, _, obs, t, _ = self._run_skill(
-                instruction=instruction,
-                phase=SkillKind.HOME,
-                item=None,
-                token=InteractToken.inactive(clearance=1.0),
-                max_steps=self.cfg.home_steps,
-                obs=obs,
-                t=t,
-                frames=frames,
-                hud_prefix=hud_prefix,
-                on_step=on_step,
-                status_fn=status_fn,
-            )
+            if self.cfg.latch_gripper:
+                obs, t = self._park_home_pose(
+                    instruction=instruction,
+                    obs=obs,
+                    t=t,
+                    frames=frames,
+                    hud_prefix=hud_prefix,
+                    on_step=on_step,
+                    status_fn=status_fn,
+                )
+            else:
+                _, _, obs, t, _ = self._run_skill(
+                    instruction=instruction,
+                    phase=SkillKind.HOME,
+                    item=None,
+                    token=InteractToken.inactive(clearance=1.0),
+                    max_steps=self.cfg.home_steps,
+                    obs=obs,
+                    t=t,
+                    frames=frames,
+                    hud_prefix=hud_prefix,
+                    on_step=on_step,
+                    status_fn=status_fn,
+                )
         return obs, t
 
     def run_episode(
@@ -405,7 +533,7 @@ class InteractTokenHarness:
                     app_steps += extra_app
                     raw_wpt, wrist_raw = self.reasoner.point_grasp_wrist_grid(item, obs["wrist"])
                 wrist_pt = wrist_tracker.init(obs["wrist"], raw_wpt) if self.cfg.track_wrist_live else raw_wpt
-            lower_tok = grasp_tok.with_wrist(wrist_pt, (wrist_w, wrist_h))
+            lower_tok = self._sanitize_wrist_token(grasp_tok, wrist_pt, (wrist_w, wrist_h))
 
             def _live_wrist_updater(
                 cur_obs: dict[str, Any],
@@ -413,7 +541,7 @@ class InteractTokenHarness:
                 _trk: WristPatchTracker = wrist_tracker,
                 _wsz: tuple[int, int] = (wrist_w, wrist_h),
             ) -> InteractToken:
-                return cur_tok.with_wrist(_trk.update(cur_obs["wrist"]), _wsz)
+                return self._sanitize_wrist_token(cur_tok, _trk.update(cur_obs["wrist"]), _wsz)
 
             # 4. LOWER (100% SmolVLA, live 30 Hz wrist tracking).
             low_settled, _, obs, t, low_steps = self._run_skill(
@@ -596,6 +724,16 @@ class InteractTokenHarness:
 
             packed.append(item)
             remaining = [x for x in remaining if x != item]
+            if remaining and self.cfg.park_home_on_retry and self.cfg.latch_gripper:
+                obs, t = self._park_home_pose(
+                    instruction=instruction,
+                    obs=obs,
+                    t=t,
+                    frames=frames,
+                    hud_prefix=hud,
+                    on_step=on_step,
+                    status_fn=status_fn,
+                )
             trace.append(
                 {
                     "cycle": cycle,

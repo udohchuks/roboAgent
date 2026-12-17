@@ -20,11 +20,11 @@ from robot_agent.ral.safety import SafetyKernel, ServoGraspGate
 class CheckThresholds:
     """Tunable thresholds for the fixed check library."""
 
-    chunk0_guard_ticks: int = 4       # ignore chunk-0 gripper spike right after vla.reset()
+    chunk0_guard_ticks: int = 16      # ignore chunk-0 gripper noise right after vla.reset()
     settle_window: int = 12           # consecutive ticks required to declare EE settled
     settle_tol_m: float = 0.0025      # max EE displacement across settle window (m)
     min_skill_ticks: int = 30         # minimum ticks before settle check can stop a skill
-    min_close_ticks: int = 24         # minimum clamping dwell ticks before stop_on_holding
+    min_close_ticks: int = 28         # minimum clamping dwell ticks before stop_on_holding
     wrist_center_tol_norm: float = 0.16  # max normalized distance from wrist image center
     box_edge_margin_px: int = 18      # min distance from image/box borders for safe release
 
@@ -102,6 +102,7 @@ def apply_safety_hold(
     current: dict[str, float],
     *,
     smooth_carry: bool = False,
+    grip_cmd: float | None = None,
     model: object | None = None,
     data_scratch: object | None = None,
     site_id: int | None = None,
@@ -114,7 +115,7 @@ def apply_safety_hold(
         current,
         alpha=0.0,
         smooth_carry=smooth_carry,
-        grip_cmd=None,
+        grip_cmd=grip_cmd,
         model=model,  # type: ignore[arg-type]
         data_scratch=data_scratch,  # type: ignore[arg-type]
         site_id=site_id,
